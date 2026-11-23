@@ -46,7 +46,7 @@ class CustomChannelTest {
         var channel = new Settings.ChannelSettings("public", "", 0, true, List.of("g"),
                 "{player}: {message}", "", "", List.of());
         return new Settings("server", true, 0, 0, 1, 256, "public", "private", "!", "public",
-                List.of(), Map.of("public", channel), "", "", "", null, "en_US");
+                List.of(), Map.of("public", channel), "", "", "", null, "en_US", false);
     }
 
     private Player player(String name) {
@@ -68,7 +68,7 @@ class CustomChannelTest {
         when(owner.isEnabled()).thenReturn(true);
         when(plugin.getLogger()).thenReturn(java.util.logging.Logger.getAnonymousLogger());
         doAnswer(call -> { deliveries.add(call.getArgument(1)); return null; })
-                .when(scheduler).runAtEntity(any(), any());
+                .when(scheduler).executeAtEntity(any(), any());
         when(filters.filterChatPreservingMatches(anyString(), any(), any())).thenAnswer(call -> call.getArgument(0));
         when(renderer.render(any(), any(), any(), anyString(), anyBoolean())).thenReturn(
                 new MessageRenderer.RenderedMessage(Component.text("message"), Set.of(), false, Map.of()));

@@ -1,6 +1,9 @@
 # Locale file name under plugins/FXChat/lang/.
 language: zh_CN
 
+# Log each chat's receipt, scheduling, processing and local delivery timings (no message content).
+debug: false
+
 chat:
   default-channel: 公开
   private-channel: 私聊

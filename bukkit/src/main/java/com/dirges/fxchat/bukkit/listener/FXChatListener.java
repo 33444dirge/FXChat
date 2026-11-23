@@ -65,13 +65,38 @@ public final class FXChatListener implements Listener {
         this.playerChannels = playerChannels;
     }
 
+    @EventHandler(priority = EventPriority.LOWEST)
+    public void traceChatStart(AsyncChatEvent event) {
+        if (chatService.settings().debug()) {
+            Bukkit.getLogger().info("[FXChat] ChatDebug event-start sender="
+                    + event.getPlayer().getUniqueId() + ", at=" + System.currentTimeMillis());
+        }
+    }
+
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onChat(AsyncChatEvent event) {
         // Let Paper complete signed-chat acknowledgement while FXChat delivers the message itself.
         event.viewers().clear();
         Player player = event.getPlayer();
         String message = PlainTextComponentSerializer.plainText().serialize(event.message());
-        scheduler.runAtEntity(player, () -> chatService.handleChat(player, message));
+        if (!chatService.settings().debug()) {
+            scheduler.executeAtEntity(player, () -> chatService.handleChat(player, message));
+            return;
+        }
+        long received = System.nanoTime();
+        java.util.UUID senderId = player.getUniqueId();
+        Bukkit.getLogger().info("[FXChat] ChatDebug received sender=" + senderId
+                + ", at=" + System.currentTimeMillis());
+        scheduler.executeAtEntity(player, () -> {
+            long started = System.nanoTime();
+            chatService.handleChat(player, message);
+            long finished = System.nanoTime();
+            if (chatService.settings().debug()) {
+                Bukkit.getLogger().info("[FXChat] ChatDebug handled sender=" + senderId
+                        + ", scheduler-wait=" + (started - received) / 1_000_000L
+                        + "ms, processing=" + (finished - started) / 1_000_000L + "ms");
+            }
+        });
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)

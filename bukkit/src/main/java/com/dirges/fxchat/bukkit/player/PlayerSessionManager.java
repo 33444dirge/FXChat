@@ -121,7 +121,7 @@ public final class PlayerSessionManager {
             removeExpiredSession(ref);
             return;
         }
-        scheduler.runAtEntity(player, () -> task.accept(player));
+        scheduler.executeAtEntity(player, () -> task.accept(player));
     }
 
     public void broadcast(
@@ -165,7 +165,7 @@ public final class PlayerSessionManager {
                 continue;
             }
             pending.incrementAndGet();
-            scheduler.runAtEntity(player, () -> {
+            scheduler.executeAtEntity(player, () -> {
                 try {
                     if (!player.isOnline()) {
                         return;

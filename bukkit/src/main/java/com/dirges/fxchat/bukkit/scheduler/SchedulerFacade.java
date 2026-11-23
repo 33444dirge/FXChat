@@ -30,6 +30,18 @@ public final class SchedulerFacade implements AutoCloseable {
         }
     }
 
+    /** Runs immediately when this thread already owns the entity, otherwise schedules safely. */
+    public void executeAtEntity(Entity entity, Runnable task) {
+        if (closed.get()) {
+            return;
+        }
+        if (folia ? Bukkit.isOwnedByCurrentRegion(entity) : Bukkit.isPrimaryThread()) {
+            runGuarded(task);
+        } else {
+            runAtEntity(entity, task);
+        }
+    }
+
     public void runAtEntityDelayed(Entity entity, Runnable task, long ticks) {
         long delay = Math.max(1L, ticks);
         if (closed.get()) {

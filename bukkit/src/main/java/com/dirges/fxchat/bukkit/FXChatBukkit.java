@@ -100,7 +100,9 @@ public final class FXChatBukkit extends JavaPlugin {
         ));
         saveDefaultDirectoryIfMissing("filters", List.of("filters/local.txt"));
 
+        updateConfigurationFiles();
         settings = settingsLoader.load();
+        getLogger().info("Chat debug logging: " + (settings.debug() ? "enabled" : "disabled"));
         chatFilters = new ChatFilterService(scheduler, new java.io.File(getDataFolder(), "filters.yml"), getLogger()::warning);
         chatFilters.update(settings.filters());
         messages = new MessageService(getDataFolder(), getLogger()::warning);
@@ -282,6 +284,27 @@ public final class FXChatBukkit extends JavaPlugin {
         return chatService == null ? settings : chatService.settings();
     }
 
+    private void updateConfigurationFiles() {
+        for (String resource : List.of(
+                "config.yml", "proxy.yml", "database.yml", "filters.yml", "functions.yml",
+                "custom-functions.yml", "ignore-gui.yml",
+                "channels/公开.yml", "channels/附近.yml", "channels/私聊.yml",
+                "lang/zh_CN.yml", "lang/en_US.yml")) {
+            java.io.File file = new java.io.File(getDataFolder(), resource);
+            // Directory entries may have been intentionally removed by the administrator.
+            if (resource.contains("/") && !file.isFile()) {
+                continue;
+            }
+            try {
+                if (com.dirges.fxchat.bukkit.config.ConfigUpdater.update(file, resource, this::getResource)) {
+                    getLogger().info("Added missing configuration keys to " + resource);
+                }
+            } catch (java.io.IOException | org.bukkit.configuration.InvalidConfigurationException exception) {
+                throw new IllegalStateException("Could not update configuration " + resource, exception);
+            }
+        }
+    }
+
     public void validateChannelCommands(List<String> aliases) {
         if (commandMap == null) return;
         for (String alias : aliases) {
@@ -298,6 +321,7 @@ public final class FXChatBukkit extends JavaPlugin {
     public void reloadSettings(UUID replyPlayerId) {
         scheduler.runAsync(() -> {
             try {
+                updateConfigurationFiles();
                 Settings nextSettings = settingsLoader.load();
                 FunctionSettings nextFunctions = FunctionSettings.load(
                         new java.io.File(getDataFolder(), "functions.yml"), getLogger()::warning);
@@ -310,6 +334,7 @@ public final class FXChatBukkit extends JavaPlugin {
                     try {
                     chatService.updateSettings(nextSettings);
                     settings = nextSettings;
+                    getLogger().info("Chat debug logging: " + (nextSettings.debug() ? "enabled" : "disabled"));
                     functions.updateSettings(nextFunctions);
                     functions.updateCustomFunctions(nextCustomFunctions);
                     mentionCompletions.updateMentionAll(

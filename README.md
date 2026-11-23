@@ -70,7 +70,15 @@ Commands:
 
 Use `/fxchat channel 公开` or `/g message` for the public channel. Use `/fxchat channel 附近` or `/f message` for the 80-block nearby channel. MiniMessage is always enabled for player chat. Use `/fxchat reload` after changing configuration.
 
+启动及 `/fxchat reload` 时会将插件内置 YAML 配置中缺失的键自动补全并保存，保留已有值、自定义键、列表和注释。已删除的默认频道或语言文件不会重新生成；自建频道、语言文件和脚本不套用默认模板。YAML 语法错误时停止更新该文件，避免覆盖原内容。
+
+`config.yml` 中的 `debug` 默认为 `false`。设为 `true` 并执行 `/fxchat reload` 后启用聊天诊断日志：每条聊天都会记录接收时间、调度等待与处理耗时，公共聊天还会记录本服投递耗时和接收人数，不记录聊天内容。启动及重载时会输出此开关的实际状态。`local-send` 表示插件已调用发送接口，不代表客户端已显示消息。
+
 MiniMessage tags use the Adventure version provided by the server. Sprite and head tags require Minecraft 1.21.9+ with Adventure 4.25.0+. The notation `<sprite[:atlas]:sprite>` describes an optional atlas; use `<sprite:block/stone>` or `<sprite:'minecraft:blocks':'minecraft:block/stone'>` in messages. Quote namespaced IDs so their colons are not treated as argument separators. Player sprite input uses the `fxchat.color.chat.minimessages.sprite` permission (or the MiniMessage parent permission).
+
+阴影使用 MiniMessage 标准标签，例如 `<shadow:#00000080>文字</shadow>`；`<!shadow>文字</!shadow>` 可关闭阴影。玩家输入沿用 `fxchat.color.chat.minimessages.shadow-color` 权限（或对应 MiniMessage 父权限）。`<shadow>` 需要颜色参数。
+
+按键标签使用 `<key:key.jump>`（权限后缀 `minimessages.keybind`），Shift 点击插入文本使用 `<insert:'文本'>显示内容</insert>`（权限后缀 `minimessages.insertion`）。单项权限可独立授权，无需额外授予 MiniMessage 父权限；聊天、告示牌和铁砧使用各自的权限前缀。
 
 Mute data is stored in `database.yml`. The default is file-based H2 at `data/fxchat`; set `type: mysql` and fill in the `mysql` section when all servers should share one database. Mute durations accept seconds (`60` or `60s`), minutes, hours, days, weeks, or `永久`.
 

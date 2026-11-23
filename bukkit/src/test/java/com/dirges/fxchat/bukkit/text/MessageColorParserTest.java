@@ -3,6 +3,7 @@ package com.dirges.fxchat.bukkit.text;
 import net.kyori.adventure.key.Key;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.ObjectComponent;
+import net.kyori.adventure.text.format.ShadowColor;
 import net.kyori.adventure.text.minimessage.MiniMessage;
 import net.kyori.adventure.text.object.SpriteObjectContents;
 import org.junit.jupiter.api.Test;
@@ -25,6 +26,10 @@ class MessageColorParserTest {
             "<sprite:blocks:block/stone>",
             "<sprite:'minecraft:blocks':'minecraft:block/stone'>",
             "<head:Steve>",
+            "<key:key.jump>",
+            "<insert:'hello world'>insert</insert>",
+            "<shadow:#11223344>shadow</shadow>",
+            "<!shadow>no shadow</!shadow>",
             "<red>red</red><dark_grey>gray</dark_grey><colour:blue>blue</colour>",
             "<em>italic</em><!italic>plain</!italic><bold:false>plain</bold>",
             "<lang:chat.type.text:'<gold>name</gold>':message>",
@@ -50,6 +55,33 @@ class MessageColorParserTest {
     }
 
     @Test
+    void rendersShadowWithExistingShadowColorPermission() {
+        Component component = MINI_MESSAGE.deserialize(MessageColorParser.filterMiniMessage(
+                "<shadow:#11223344>text</shadow>", EnumSet.of(MiniFeature.SHADOW_COLOR)));
+        assertEquals(Component.text("text").shadowColor(ShadowColor.fromHexString("#11223344")), component);
+    }
+
+    @Test
+    void rendersDisabledShadowWithExistingShadowColorPermission() {
+        Component component = MINI_MESSAGE.deserialize(MessageColorParser.filterMiniMessage(
+                "<!shadow>text</!shadow>", EnumSet.of(MiniFeature.SHADOW_COLOR)));
+        assertEquals(Component.text("text").shadowColor(ShadowColor.none()), component);
+    }
+
+    @Test
+    void rendersStandardKeybindTag() {
+        assertEquals(Component.keybind("key.jump"), MINI_MESSAGE.deserialize(
+                MessageColorParser.filterMiniMessage("<key:key.jump>", EnumSet.of(MiniFeature.KEYBIND))));
+    }
+
+    @Test
+    void rendersStandardInsertionTag() {
+        assertEquals(Component.text("text").insertion("hello world"), MINI_MESSAGE.deserialize(
+                MessageColorParser.filterMiniMessage("<insert:'hello world'>text</insert>",
+                        EnumSet.of(MiniFeature.INSERTION))));
+    }
+
+    @Test
     void rendersSpriteWithExplicitAtlas() {
         ObjectComponent component = assertInstanceOf(ObjectComponent.class,
                 MINI_MESSAGE.deserialize(MessageColorParser.filterMiniMessage(
@@ -62,6 +94,10 @@ class MessageColorParserTest {
     @ParameterizedTest
     @ValueSource(strings = {
             "<red>text</red>",
+            "<key:key.jump>",
+            "<insert:'hello world'>text</insert>",
+            "<shadow:#11223344>text</shadow>",
+            "<!shadow>text</!shadow>",
             "<!bold>text</!bold>",
             "<sprite:'minecraft:blocks':'minecraft:block/stone'>",
             "<br/>",

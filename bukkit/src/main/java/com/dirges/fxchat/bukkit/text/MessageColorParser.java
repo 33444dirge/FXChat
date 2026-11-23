@@ -144,7 +144,7 @@ public final class MessageColorParser {
         if (name.startsWith("!")) name = name.substring(1);
         if (name.startsWith("#") || name.equals("color") || name.equals("colour") || name.equals("c")
                 || isNamedColor(name)) return MiniFeature.COLOR;
-        if (name.equals("shadow-color")) return MiniFeature.SHADOW_COLOR;
+        if (name.equals("shadow") || name.equals("shadow-color")) return MiniFeature.SHADOW_COLOR;
         if (name.equals("reset") || name.equals("reset-color") || name.equals("reset-decoration")) return MiniFeature.RESET;
         if (name.equals("bold") || name.equals("b") || name.equals("italic") || name.equals("i")
                 || name.equals("em")
@@ -153,10 +153,10 @@ public final class MessageColorParser {
         return switch (name) {
             case "click" -> MiniFeature.CLICK;
             case "hover" -> MiniFeature.HOVER;
-            case "keybind" -> MiniFeature.KEYBIND;
+            case "key", "keybind" -> MiniFeature.KEYBIND;
             case "translatable", "translate", "tr", "lang" -> MiniFeature.TRANSLATABLE;
             case "fallback", "translate_or", "tr_or", "lang_or" -> MiniFeature.FALLBACK;
-            case "insertion" -> MiniFeature.INSERTION;
+            case "insert", "insertion" -> MiniFeature.INSERTION;
             case "rainbow" -> MiniFeature.RAINBOW;
             case "gradient" -> MiniFeature.GRADIENT;
             case "transition" -> MiniFeature.TRANSITION;

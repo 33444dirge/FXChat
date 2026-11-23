@@ -15,6 +15,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.EnumSet;
+import java.util.Locale;
 
 public final class MessageRenderer {
     private static final String PLAYER_TAG = "fxchat_player";
@@ -75,19 +76,18 @@ public final class MessageRenderer {
     public String prepareInput(Player player, String message, ColorTarget target) {
         String result = message == null ? "" : message;
         boolean legacy = hasColorPermission(player, target, "legacy");
-        boolean miniMessage = hasColorPermission(player, target, "minimessages");
-        if (miniMessage) {
-            result = MessageColorParser.filterMiniMessage(result, miniFeatures(player, target));
-        } else {
-            result = this.miniMessage.escapeTags(result);
-        }
+        result = MessageColorParser.filterMiniMessage(result, miniFeatures(player, target));
         EnumSet<MessageColorParser.LegacyFeature> legacyFeatures = legacyFeatures(player, target);
         result = MessageColorParser.convert(result, legacyFeatures);
         return legacy ? result : MessageColorParser.neutralizeSectionSigns(result);
     }
 
     public boolean hasAnyColorPermission(Player player, ColorTarget target) {
-        return hasColorPermission(player, target, "legacy") || hasColorPermission(player, target, "minimessages");
+        return !legacyFeatures(player, target).isEmpty() || hasMiniMessagePermission(player, target);
+    }
+
+    public boolean hasMiniMessagePermission(Player player, ColorTarget target) {
+        return !miniFeatures(player, target).isEmpty();
     }
 
     public boolean hasColorPermission(Player player, ColorTarget target, String syntax) {
@@ -103,7 +103,7 @@ public final class MessageRenderer {
     private EnumSet<MessageColorParser.LegacyFeature> legacyFeatures(Player player, ColorTarget target) {
         EnumSet<MessageColorParser.LegacyFeature> result = EnumSet.noneOf(MessageColorParser.LegacyFeature.class);
         for (MessageColorParser.LegacyFeature feature : MessageColorParser.LegacyFeature.values()) {
-            if (hasColorPermission(player, target, "legacy." + feature.name().toLowerCase())) result.add(feature);
+            if (hasColorPermission(player, target, "legacy." + feature.name().toLowerCase(Locale.ROOT))) result.add(feature);
         }
         return result;
     }
@@ -111,7 +111,7 @@ public final class MessageRenderer {
     private EnumSet<MessageColorParser.MiniFeature> miniFeatures(Player player, ColorTarget target) {
         EnumSet<MessageColorParser.MiniFeature> result = EnumSet.noneOf(MessageColorParser.MiniFeature.class);
         for (MessageColorParser.MiniFeature feature : MessageColorParser.MiniFeature.values()) {
-            if (hasColorPermission(player, target, "minimessages." + feature.name().toLowerCase().replace('_', '-'))) {
+            if (hasColorPermission(player, target, "minimessages." + feature.name().toLowerCase(Locale.ROOT).replace('_', '-'))) {
                 result.add(feature);
             }
         }

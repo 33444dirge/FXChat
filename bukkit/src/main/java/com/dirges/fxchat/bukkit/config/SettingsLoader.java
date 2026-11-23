@@ -111,7 +111,8 @@ public final class SettingsLoader {
                         "<dark_gray>[监听]</dark_gray> <gold>{sender}</gold> <green>-></green> "
                                 + "<aqua>{target}</aqua><gray>: </gray>{message}"),
                 privateCommands,
-                language
+                language,
+                config.getBoolean("debug", false)
         );
     }
 

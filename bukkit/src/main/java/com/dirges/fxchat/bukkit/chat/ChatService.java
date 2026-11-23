@@ -472,6 +472,7 @@ public final class ChatService implements AutoCloseable, com.dirges.fxchat.bukki
 
     private void sendPublicMessageChecked(Player player, String channelId, String rawMessage) {
         Settings current = settings;
+        long processingStarted = current.debug() ? System.nanoTime() : 0L;
         Settings.ChannelSettings channel = current.channel(channelId);
         if (channel == null) {
             messages.send(player, "chat.channel-not-found");
@@ -547,6 +548,7 @@ public final class ChatService implements AutoCloseable, com.dirges.fxchat.bukki
         MessageRenderer.RenderedMessage rendered = renderer.render(player, current, channel, message, false);
         Component component = rendered.component();
         UUID messageId = UUID.randomUUID();
+        long preparedNanos = current.debug() ? System.nanoTime() - processingStarted : 0L;
         String deliveredChannelId = channel.id();
         double deliveredChannelRange = channel.range();
         seenMessages.markIfNew(messageId);
@@ -555,13 +557,22 @@ public final class ChatService implements AutoCloseable, com.dirges.fxchat.bukki
                         && (custom == null || (customChannel(deliveredChannelId) == custom
                         && senderGroup.equals(group(custom, snapshot.id()))
                         && senderGroup.equals(group(custom, recipient.getUniqueId())))),
-                recipient -> functions.notifyMention(
-                recipient,
-                player.getUniqueId(),
-                player.getName(),
-                rendered.mentionedPlayers(),
-                rendered.mentionAll()),
+                recipient -> {
+                    if (current.debug() && recipient.getUniqueId().equals(snapshot.id())) {
+                        plugin.getLogger().info("ChatDebug local-send message=" + messageId
+                                + ", sender=" + snapshot.id() + ", preparation=" + preparedNanos / 1_000_000L
+                                + "ms, delivery-wait=" + (System.nanoTime() - processingStarted - preparedNanos)
+                                / 1_000_000L + "ms, at=" + System.currentTimeMillis());
+                    }
+                    functions.notifyMention(recipient, snapshot.id(), snapshot.name(),
+                            rendered.mentionedPlayers(), rendered.mentionAll());
+                },
                 delivered -> {
+                    if (current.debug()) {
+                        plugin.getLogger().info("ChatDebug local-broadcast message=" + messageId
+                                + ", recipients=" + delivered + ", elapsed="
+                                + (System.nanoTime() - processingStarted) / 1_000_000L + "ms");
+                    }
                     if (deliveredChannelRange > 0 && delivered <= 1) {
                         scheduler.runAtEntity(player, () -> {
                             if (player.isOnline()) {
@@ -576,7 +587,7 @@ public final class ChatService implements AutoCloseable, com.dirges.fxchat.bukki
                     player,
                     renderer.prepareInput(player, message, MessageRenderer.ColorTarget.CHAT),
                     channel.id(),
-                    renderer.hasColorPermission(player, MessageRenderer.ColorTarget.CHAT, "minimessages"),
+                    renderer.hasMiniMessagePermission(player, MessageRenderer.ColorTarget.CHAT),
                     renderer.hasColorPermission(player, MessageRenderer.ColorTarget.CHAT, "legacy"));
         }
         if (current.proxyEnabled() && channel.crossServer()) {
