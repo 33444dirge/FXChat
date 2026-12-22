@@ -2,6 +2,8 @@ package com.dirges.fxchat.velocity;
 
 import com.dirges.fxchat.common.protocol.ChatPacket;
 import com.dirges.fxchat.common.protocol.DirectoryPacket;
+import com.dirges.fxchat.common.protocol.MentionDirectoryPacket;
+import com.dirges.fxchat.common.protocol.MentionPacket;
 import com.dirges.fxchat.common.protocol.PacketCodec;
 import com.dirges.fxchat.common.protocol.PrivateMessagePacket;
 import com.dirges.fxchat.common.protocol.MutePacket;
@@ -25,25 +27,33 @@ import org.slf4j.Logger;
 
 import java.io.IOException;
 import java.util.Collection;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 @Plugin(
         id = "fxchat",
         name = "FXChat",
-        version = "1.0.4",
+        version = "1.0.5-SNAPSHOT",
         authors = {"33444_dirge"}
 )
 public final class FXChatVelocity {
     private static final MinecraftChannelIdentifier CHANNEL = MinecraftChannelIdentifier.create("fxchat", "main");
+    private static final MinecraftChannelIdentifier MENTIONS = MinecraftChannelIdentifier.from(MentionPacket.CHANNEL);
     private static final long MIN_FORWARD_INTERVAL_MILLIS = 100L;
 
     private final ProxyServer proxy;
     private final Logger logger;
     private final ConcurrentHashMap<UUID, Long> lastForward = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<UUID, String> playerNames = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<UUID, BackendMentionState> mentionStates = new ConcurrentHashMap<>();
+    private final AtomicLong mentionRevision = new AtomicLong(System.nanoTime());
     private final Object directoryLock = new Object();
     private volatile ScheduledTask directoryTask;
     private volatile boolean enabled;
@@ -56,9 +66,12 @@ public final class FXChatVelocity {
 
     @Subscribe
     public void onProxyInitialization(ProxyInitializeEvent event) {
-        proxy.getChannelRegistrar().register(CHANNEL);
-        proxy.getAllPlayers().forEach(player -> playerNames.put(player.getUniqueId(), player.getUsername()));
+        proxy.getChannelRegistrar().register(CHANNEL, MENTIONS);
         enabled = true;
+        proxy.getAllPlayers().forEach(player -> {
+            playerNames.put(player.getUniqueId(), player.getUsername());
+            requestMentionStatus(player);
+        });
         requestDirectoryBroadcast();
         logger.info("FXChat Velocity bridge enabled.");
     }
@@ -74,17 +87,38 @@ public final class FXChatVelocity {
         UUID playerId = event.getPlayer().getUniqueId();
         playerNames.remove(playerId);
         lastForward.remove(playerId);
+        mentionStates.computeIfPresent(playerId, (id, state) ->
+                state.connection().getPlayer() == event.getPlayer() ? null : state);
         requestDirectoryBroadcast();
     }
 
     @Subscribe
     public void onServerPostConnect(ServerPostConnectEvent event) {
+        Player player = event.getPlayer();
+        mentionStates.computeIfPresent(player.getUniqueId(), (id, state) ->
+                isCurrent(state.connection()) ? state : null);
+        requestMentionStatus(player);
         requestDirectoryBroadcast();
+    }
+
+    private void requestMentionStatus(Player player) {
+        player.getCurrentServer().ifPresent(connection ->
+                connection.sendPluginMessage(MENTIONS, MentionPacket.Request.INSTANCE.encode()));
     }
 
     @Subscribe
     public void onPluginMessage(PluginMessageEvent event) {
-        if (!enabled || !CHANNEL.equals(event.getIdentifier())) {
+        if (!enabled) {
+            return;
+        }
+        if (MENTIONS.equals(event.getIdentifier())) {
+            event.setResult(PluginMessageEvent.ForwardResult.handled());
+            if (event.getSource() instanceof ServerConnection connection) {
+                receiveMentionStatus(connection, event.getData());
+            }
+            return;
+        }
+        if (!CHANNEL.equals(event.getIdentifier())) {
             return;
         }
         event.setResult(PluginMessageEvent.ForwardResult.handled());
@@ -161,6 +195,33 @@ public final class FXChatVelocity {
         }
     }
 
+    private void receiveMentionStatus(ServerConnection connection, byte[] data) {
+        try {
+            if (!(MentionPacket.decode(data) instanceof MentionPacket.Status status)) {
+                return;
+            }
+            UUID playerId = connection.getPlayer().getUniqueId();
+            BackendMentionState updated = new BackendMentionState(connection, status);
+            if (mentionStates.compute(playerId, (id, previous) -> {
+                if (!isCurrent(connection) || previous != null && previous.connection() == connection
+                        && previous.status().revision() >= status.revision()) {
+                    return previous;
+                }
+                return updated;
+            }) == updated) {
+                requestDirectoryBroadcast();
+            }
+        } catch (IOException exception) {
+            logger.warn("Dropped malformed FXChat mention status", exception);
+        }
+    }
+
+    private boolean isCurrent(ServerConnection connection) {
+        Player player = connection.getPlayer();
+        return proxy.getPlayer(player.getUniqueId()).orElse(null) == player
+                && player.getCurrentServer().orElse(null) == connection;
+    }
+
     @Subscribe
     public void onProxyShutdown(ProxyShutdownEvent event) {
         enabled = false;
@@ -170,9 +231,10 @@ public final class FXChatVelocity {
                 directoryTask = null;
             }
         }
-        proxy.getChannelRegistrar().unregister(CHANNEL);
+        proxy.getChannelRegistrar().unregister(CHANNEL, MENTIONS);
         lastForward.clear();
         playerNames.clear();
+        mentionStates.clear();
     }
 
     private void forward(ChatPacket packet, String originServer) {
@@ -246,14 +308,41 @@ public final class FXChatVelocity {
             return;
         }
         byte[] data;
+        Map<UUID, String> names = Map.copyOf(playerNames);
         try {
-            data = PacketCodec.encode(new DirectoryPacket(playerNames));
+            data = PacketCodec.encode(new DirectoryPacket(names));
         } catch (RuntimeException exception) {
             logger.warn("Could not encode FXChat player directory", exception);
             return;
         }
+        long revision = mentionRevision.updateAndGet(previous -> Math.max(previous + 1, System.nanoTime()));
+        Map<RegisteredServer, Set<UUID>> localMentionable = new HashMap<>();
+        Set<UUID> mentionable = new HashSet<>();
+        mentionStates.forEach((id, state) -> {
+            if (isCurrent(state.connection())) {
+                Set<UUID> local = localMentionable.computeIfAbsent(state.connection().getServer(),
+                        ignored -> new HashSet<>());
+                if (state.status().mentionable() && names.containsKey(id)) {
+                    local.add(id);
+                    mentionable.add(id);
+                }
+            }
+        });
         for (RegisteredServer server : proxy.getAllServers()) {
-            server.sendPluginMessage(CHANNEL, data);
+            Set<UUID> local = localMentionable.get(server);
+            if (local == null) {
+                server.sendPluginMessage(CHANNEL, data);
+                continue;
+            }
+            Set<UUID> remote = new HashSet<>(mentionable);
+            // After a player leaves, its prior local state must not be reused as a remote confirmation.
+            remote.removeAll(local);
+            try {
+                server.sendPluginMessage(CHANNEL, PacketCodec.encode(new MentionDirectoryPacket(revision, names, remote)));
+            } catch (IllegalArgumentException exception) {
+                logger.warn("Could not encode FXChat mention directory", exception);
+                server.sendPluginMessage(CHANNEL, data);
+            }
         }
     }
 
@@ -289,4 +378,6 @@ public final class FXChatVelocity {
         }
         return accepted[0];
     }
+
+    private record BackendMentionState(ServerConnection connection, MentionPacket.Status status) { }
 }

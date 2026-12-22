@@ -8,7 +8,6 @@ import com.dirges.fxchat.bukkit.function.ChatFunctionService;
 import com.dirges.fxchat.bukkit.hook.BlockLockerHook;
 import com.dirges.fxchat.bukkit.moderation.IgnoreService;
 import com.dirges.fxchat.bukkit.player.PlayerSessionManager;
-import com.dirges.fxchat.bukkit.player.PlayerChannelService;
 import com.dirges.fxchat.bukkit.render.MessageRenderer;
 import com.dirges.fxchat.bukkit.scheduler.SchedulerFacade;
 import io.papermc.paper.event.player.AsyncChatEvent;
@@ -29,6 +28,9 @@ import org.bukkit.event.inventory.InventoryDragEvent;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.meta.ItemMeta;
 
+import java.util.UUID;
+import java.util.function.Consumer;
+
 public final class FXChatListener implements Listener {
     private final SchedulerFacade scheduler;
     private final ChatService chatService;
@@ -39,7 +41,7 @@ public final class FXChatListener implements Listener {
     private final BlockLockerHook blockLocker;
     private final IgnoreService ignoreService;
     private final MessageRenderer renderer;
-    private final PlayerChannelService playerChannels;
+    private final Consumer<Player> initializeSession;
 
     public FXChatListener(
             SchedulerFacade scheduler,
@@ -51,7 +53,7 @@ public final class FXChatListener implements Listener {
             BlockLockerHook blockLocker,
             IgnoreService ignoreService,
             MessageRenderer renderer,
-            PlayerChannelService playerChannels
+            Consumer<Player> initializeSession
     ) {
         this.scheduler = scheduler;
         this.chatService = chatService;
@@ -62,7 +64,7 @@ public final class FXChatListener implements Listener {
         this.blockLocker = blockLocker;
         this.ignoreService = ignoreService;
         this.renderer = renderer;
-        this.playerChannels = playerChannels;
+        this.initializeSession = initializeSession;
     }
 
     @EventHandler(priority = EventPriority.LOWEST)
@@ -75,21 +77,31 @@ public final class FXChatListener implements Listener {
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onChat(AsyncChatEvent event) {
-        // Let Paper complete signed-chat acknowledgement while FXChat delivers the message itself.
         event.viewers().clear();
         Player player = event.getPlayer();
-        String message = PlainTextComponentSerializer.plainText().serialize(event.message());
+        UUID senderId = player.getUniqueId();
+        var personal = chatService.personalMute(senderId);
+        if (personal.pending()) {
+            event.setCancelled(true);
+            scheduler.executeAtEntity(player, () -> chatService.reportPendingMuteCheck(player));
+            return;
+        }
+        // A bridge at MONITOR can forward uncancelled chat even with no viewers.
+        boolean shadow = chatService.settings().shadowMute() && personal.record() != null;
+        var input = chatService.prepareIncoming(PlainTextComponentSerializer.plainText().serialize(event.message()));
+        if (shadow || input.selfOnly() || input.check() == null) {
+            event.setCancelled(true);
+        }
         if (!chatService.settings().debug()) {
-            scheduler.executeAtEntity(player, () -> chatService.handleChat(player, message));
+            scheduler.executeAtEntity(player, () -> chatService.handleIncoming(player, input, shadow));
             return;
         }
         long received = System.nanoTime();
-        java.util.UUID senderId = player.getUniqueId();
         Bukkit.getLogger().info("[FXChat] ChatDebug received sender=" + senderId
                 + ", at=" + System.currentTimeMillis());
         scheduler.executeAtEntity(player, () -> {
             long started = System.nanoTime();
-            chatService.handleChat(player, message);
+            chatService.handleIncoming(player, input, shadow);
             long finished = System.nanoTime();
             if (chatService.settings().debug()) {
                 Bukkit.getLogger().info("[FXChat] ChatDebug handled sender=" + senderId
@@ -128,18 +140,17 @@ public final class FXChatListener implements Listener {
         }
     }
 
-    @EventHandler
+    @EventHandler(priority = EventPriority.MONITOR)
     public void onJoin(PlayerJoinEvent event) {
-        Player player = event.getPlayer();
-        sessions.join(player);
-        playerChannels.restore(player.getUniqueId(), sessions);
-        mentionCompletions.refreshFor(player.getUniqueId());
+        initializeSession.accept(event.getPlayer());
     }
 
     @EventHandler
     public void onQuit(PlayerQuitEvent event) {
-        sessions.quit(event.getPlayer().getUniqueId());
-        chatService.removePlayer(event.getPlayer().getUniqueId());
+        UUID playerId = event.getPlayer().getUniqueId();
+        sessions.quit(playerId);
+        chatService.removePlayer(playerId);
+        mentionCompletions.forget(playerId);
         mentionCompletions.refresh();
     }
 

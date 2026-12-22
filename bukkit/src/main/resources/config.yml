@@ -4,6 +4,11 @@ language: zh_CN
 # Log each chat's receipt, scheduling, processing and local delivery timings (no message content).
 debug: false
 
+mute:
+  # 个人禁言时仅向发言者本人显示消息，并在子服日志记录过滤后的内容（含私聊）。
+  # 设为 false 恢复原来的禁言提示。全服禁言 /muteall 始终保留提示。
+  shadow-mute: true
+
 chat:
   default-channel: 公开
   private-channel: 私聊

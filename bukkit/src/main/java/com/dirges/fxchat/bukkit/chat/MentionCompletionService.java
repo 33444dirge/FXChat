@@ -1,8 +1,13 @@
 package com.dirges.fxchat.bukkit.chat;
 
+import com.dirges.fxchat.bukkit.config.FunctionSettings;
 import com.dirges.fxchat.bukkit.player.PlayerSessionManager;
 import com.dirges.fxchat.bukkit.scheduler.SchedulerFacade;
+import org.bukkit.entity.Player;
 
+import java.lang.ref.WeakReference;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -14,26 +19,23 @@ public final class MentionCompletionService implements AutoCloseable {
     private final SchedulerFacade scheduler;
     private final PlayerSessionManager sessions;
     private final Object lock = new Object();
-    private final Set<String> advertisedNames = new LinkedHashSet<>();
-    private volatile boolean mentionAllEnabled;
-    private volatile List<String> mentionAllKeys;
+    private final Map<UUID, Viewer> advertised = new HashMap<>();
+    private volatile Set<String> candidates = Set.of();
+    private volatile FunctionSettings settings;
     private volatile boolean closed;
 
     public MentionCompletionService(
             SchedulerFacade scheduler,
             PlayerSessionManager sessions,
-            boolean mentionAllEnabled,
-            List<String> mentionAllKeys
+            FunctionSettings settings
     ) {
         this.scheduler = scheduler;
         this.sessions = sessions;
-        this.mentionAllEnabled = mentionAllEnabled;
-        this.mentionAllKeys = List.copyOf(mentionAllKeys);
+        this.settings = settings;
     }
 
-    public void updateMentionAll(boolean enabled, List<String> keys) {
-        mentionAllEnabled = enabled;
-        mentionAllKeys = List.copyOf(keys);
+    public void updateSettings(FunctionSettings settings) {
+        this.settings = settings;
         refresh();
     }
 
@@ -42,87 +44,129 @@ public final class MentionCompletionService implements AutoCloseable {
     }
 
     public void refreshFor(UUID initializingPlayerId) {
-        if (closed) {
-            return;
-        }
-        Map<String, PlayerSessionManager.OnlinePlayer> online = sessions.onlineNameIndex();
-        List<UUID> recipients = sessions.onlineIds();
-        Set<String> next = new LinkedHashSet<>();
-        online.values().stream()
-                .map(PlayerSessionManager.OnlinePlayer::name)
-                .filter(name -> name != null && !name.isBlank())
-                .map(name -> "@" + name)
-                .forEach(next::add);
-        if (mentionAllEnabled) {
-            mentionAllKeys.stream()
-                    .filter(key -> key != null && !key.isBlank())
-                    .forEach(next::add);
-        }
-
+        List<UUID> recipients;
         synchronized (lock) {
             if (closed) {
                 return;
             }
-            Set<String> added = difference(next, advertisedNames);
-            Set<String> removed = difference(advertisedNames, next);
-            advertisedNames.clear();
-            advertisedNames.addAll(next);
+            Set<String> next = new LinkedHashSet<>();
+            FunctionSettings current = settings;
+            if (current.mention().enabled()) {
+                sessions.onlineNameIndex().values().stream()
+                        .filter(target -> sessions.isMentionable(target.id()))
+                        .map(PlayerSessionManager.OnlinePlayer::name)
+                        .filter(name -> !name.isBlank())
+                        .map(name -> "@" + name)
+                        .forEach(next::add);
+            }
+            if (current.mentionAll().enabled()) {
+                current.mentionAll().keys().stream().filter(key -> !key.isBlank()).forEach(next::add);
+            }
+            if (next.equals(candidates)) {
+                recipients = initializingPlayerId == null ? List.of() : List.of(initializingPlayerId);
+            } else {
+                candidates = Set.copyOf(next);
+                recipients = sessions.onlineIds();
+            }
+        }
+        for (UUID playerId : recipients) {
+            sessions.runAt(playerId, scheduler, this::sendCompletions);
+        }
+    }
 
-            if (added.isEmpty() && removed.isEmpty() && initializingPlayerId == null) {
+    private void sendCompletions(Player player) {
+        if (closed || !player.isOnline()) {
+            return;
+        }
+        UUID id = player.getUniqueId();
+        Viewer viewer;
+        synchronized (lock) {
+            if (closed || !sessions.isCurrent(player)) {
                 return;
             }
-
-            for (UUID playerId : recipients) {
-                boolean initialize = initializingPlayerId != null && initializingPlayerId.equals(playerId);
-                Set<String> additions = initialize ? next : added;
-                String ownName = sessions.localName(playerId);
-                additions = withoutSelf(additions, ownName);
-
-                List<String> playerAdditions = List.copyOf(additions);
-                List<String> playerRemovals = List.copyOf(removed);
-                if (playerAdditions.isEmpty() && playerRemovals.isEmpty()) {
-                    continue;
-                }
-                sessions.runAt(playerId, scheduler, player -> {
-                    if (closed || !player.isOnline()) {
-                        return;
-                    }
-                    player.removeCustomChatCompletions(List.of("@" + player.getName()));
-                    if (!playerRemovals.isEmpty()) {
-                        player.removeCustomChatCompletions(playerRemovals);
-                    }
-                    if (!playerAdditions.isEmpty()) {
-                        player.addCustomChatCompletions(playerAdditions);
-                    }
-                });
+            viewer = advertised.get(id);
+            if (viewer == null || viewer.player.get() != player) {
+                viewer = new Viewer(player);
+                advertised.put(id, viewer);
             }
+        }
+        // Serialize packet submission with withdrawal for this connection only.
+        synchronized (viewer) {
+            if (!closed) {
+                viewer.update(player, candidates);
+            }
+        }
+    }
+
+    public void forget(UUID playerId) {
+        synchronized (lock) {
+            advertised.remove(playerId);
         }
     }
 
     @Override
     public void close() {
+        List<Viewer> viewers;
         synchronized (lock) {
             closed = true;
-            advertisedNames.clear();
+            candidates = Set.of();
+            viewers = List.copyOf(advertised.values());
+            advertised.clear();
+        }
+        // Disabled plugins cannot schedule new entity tasks. On Shiroha this API
+        // only enqueues a REMOVE packet. Never replace the client's entire list.
+        for (Viewer viewer : viewers) {
+            synchronized (viewer) {
+                Player player = viewer.player.get();
+                if (player == null) {
+                    continue;
+                }
+                try {
+                    viewer.update(player, Set.of());
+                } catch (RuntimeException failure) {
+                    // A failed connection must not interrupt the rest of onDisable.
+                    System.getLogger("FXChat").log(System.Logger.Level.WARNING,
+                            "Could not withdraw chat completions for " + viewer.name, failure);
+                }
+            }
         }
     }
 
-    private static Set<String> difference(Set<String> left, Set<String> right) {
-        Set<String> difference = new LinkedHashSet<>(left);
-        difference.removeAll(right);
-        return Set.copyOf(difference);
-    }
+    private static final class Viewer {
+        private final WeakReference<Player> player;
+        private final String name;
+        private Set<String> sent = Set.of();
 
-    private static Set<String> withoutSelf(Set<String> values, String name) {
-        if (name == null || name.isBlank()) {
-            return values;
+        private Viewer(Player player) {
+            this.player = new WeakReference<>(player);
+            this.name = player.getName();
         }
-        String self = "@" + name;
-        if (!values.contains(self)) {
-            return values;
+
+        private void update(Player recipient, Set<String> next) {
+            if (next.equals(sent)) {
+                return;
+            }
+            List<String> removed = difference(sent, next);
+            List<String> added = difference(next, sent);
+            if (!removed.isEmpty()) {
+                recipient.removeCustomChatCompletions(removed);
+            }
+            if (!added.isEmpty()) {
+                recipient.addCustomChatCompletions(added);
+            }
+            sent = next;
         }
-        Set<String> result = new LinkedHashSet<>(values);
-        result.remove(self);
-        return Set.copyOf(result);
+
+        // Keep one shared candidate snapshot, excluding self only on the wire.
+        private List<String> difference(Set<String> left, Set<String> right) {
+            String self = "@" + name;
+            List<String> result = new ArrayList<>();
+            for (String value : left) {
+                if (!value.equals(self) && !right.contains(value)) {
+                    result.add(value);
+                }
+            }
+            return result;
+        }
     }
 }

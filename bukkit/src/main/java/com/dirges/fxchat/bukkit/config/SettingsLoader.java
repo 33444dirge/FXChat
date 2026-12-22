@@ -32,9 +32,16 @@ public final class SettingsLoader {
     }
 
     public Settings load() {
+        return load(loadFilters());
+    }
+
+    public FileConfiguration loadFilters() {
+        return loadFile("filters.yml");
+    }
+
+    public Settings load(FileConfiguration filtersFile) {
         FileConfiguration config = loadFile("config.yml");
         FileConfiguration proxy = loadFile("proxy.yml");
-        FileConfiguration filtersFile = loadFile("filters.yml");
 
         String language = config.getString("language", "zh_CN").trim();
         if (language.isEmpty()) {
@@ -112,7 +119,8 @@ public final class SettingsLoader {
                                 + "<aqua>{target}</aqua><gray>: </gray>{message}"),
                 privateCommands,
                 language,
-                config.getBoolean("debug", false)
+                config.getBoolean("debug", false),
+                config.getBoolean("mute.shadow-mute", true)
         );
     }
 

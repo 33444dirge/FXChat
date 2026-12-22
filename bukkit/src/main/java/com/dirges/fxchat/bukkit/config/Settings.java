@@ -23,7 +23,8 @@ public record Settings(
         String privateSpyFormat,
         PrivateCommandSettings privateCommands,
         String language,
-        boolean debug
+        boolean debug,
+        boolean shadowMute
 ) {
     public Settings {
         filters = List.copyOf(filters);
@@ -34,7 +35,7 @@ public record Settings(
         return new Settings(serverName, proxyEnabled, cooldownMillis, antiRepeatWindowMillis,
                 antiRepeatSimilarity, maxMessageLength, defaultChannel, privateChannel,
                 globalPrefix, prefixChannel, filters, channels, privateSenderFormat,
-                privateReceiverFormat, privateSpyFormat, privateCommands, language, debug);
+                privateReceiverFormat, privateSpyFormat, privateCommands, language, debug, shadowMute);
     }
 
     public ChannelSettings channel(String id) {

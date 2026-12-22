@@ -25,6 +25,7 @@ public final class MuteService implements AutoCloseable {
     private static final long DAY = 24L * HOUR;
     private static final long WEEK = 7L * DAY;
     private static final long EXPIRED_CLEANUP_INTERVAL_TICKS = 20L * 60L;
+    private static final long SHARED_POLL_TICKS = 20L;
 
     private final File dataFolder;
     private final DatabaseSettings database;
@@ -36,6 +37,10 @@ public final class MuteService implements AutoCloseable {
     private final AtomicBoolean ready = new AtomicBoolean();
     private final AtomicBoolean closed = new AtomicBoolean();
     private final AtomicBoolean cleanupWriteInFlight = new AtomicBoolean();
+    private final AtomicBoolean initializing = new AtomicBoolean();
+    private final SharedMuteChecks shared;
+    private volatile SchedulerFacade.CancellableTask retryTask = SchedulerFacade.CancellableTask.NOOP;
+    private volatile SchedulerFacade.CancellableTask sharedPollTask = SchedulerFacade.CancellableTask.NOOP;
 
     private volatile SchedulerFacade.CancellableTask expiredCleanupTask = SchedulerFacade.CancellableTask.NOOP;
 
@@ -49,6 +54,8 @@ public final class MuteService implements AutoCloseable {
         this.database = database;
         this.scheduler = scheduler;
         this.warning = warning;
+        shared = "mysql".equals(database.type())
+                ? new SharedMuteChecks(scheduler, () -> database.openForMuteCheck(dataFolder), warning) : null;
     }
 
     public void start() {
@@ -57,14 +64,23 @@ public final class MuteService implements AutoCloseable {
                 EXPIRED_CLEANUP_INTERVAL_TICKS,
                 EXPIRED_CLEANUP_INTERVAL_TICKS
         );
+        retryTask = scheduler.runGlobalAtFixedRate(this::initialize, 100L, 100L);
+        if (shared != null) {
+            sharedPollTask = scheduler.runGlobalAtFixedRate(shared::pollOnline, SHARED_POLL_TICKS, SHARED_POLL_TICKS);
+        }
+        initialize();
+    }
+
+    private void initialize() {
+        if (closed.get() || ready.get() || !initializing.compareAndSet(false, true)) return;
         scheduler.runAsync(() -> {
             if (closed.get()) {
                 return;
             }
-            try (Connection connection = database.open(dataFolder)) {
+            try (Connection connection = database.openForMuteCheck(dataFolder)) {
                 createSchema(connection);
                 deleteExpired(connection, System.currentTimeMillis());
-                loadActive(connection, System.currentTimeMillis());
+                if (shared == null) loadActive(connection, System.currentTimeMillis());
                 loadGlobal(connection, System.currentTimeMillis());
                 for (MuteRecord record : pendingRemote.values()) {
                     saveRecord(connection, record);
@@ -76,8 +92,11 @@ public final class MuteService implements AutoCloseable {
                 }
                 pendingRemote.clear();
                 ready.set(true);
+                if (shared != null) shared.start();
             } catch (SQLException exception) {
                 warning.accept("FXChat mute database initialization failed: " + exception.getMessage());
+            } finally {
+                initializing.set(false);
             }
         });
     }
@@ -86,10 +105,35 @@ public final class MuteService implements AutoCloseable {
         return !ready.get() || closed.get();
     }
 
+    public void join(UUID id) {
+        if (shared != null) shared.join(id);
+    }
+
+    public void quit(UUID id) {
+        if (shared != null) shared.quit(id);
+    }
+
+    public void refreshSessions() {
+        if (shared != null) shared.refreshAll();
+    }
+
+    public record PersonalMute(boolean pending, MuteRecord record) {
+        public static final PersonalMute PENDING = new PersonalMute(true, null);
+        public static final PersonalMute CLEAR = new PersonalMute(false, null);
+    }
+
+    public PersonalMute personal(UUID id) {
+        if (closed.get() || !ready.get()) return PersonalMute.PENDING;
+        if (shared != null) return shared.personal(id);
+        MuteRecord record = active(id);
+        return record == null ? PersonalMute.CLEAR : new PersonalMute(false, record);
+    }
+
     public MuteRecord active(UUID playerId) {
         if (closed.get()) {
             return null;
         }
+        if (shared != null) return shared.personal(playerId).record();
         MuteRecord record = active.get(playerId);
         if (record != null && record.activeAt(System.currentTimeMillis())
                 && active.remove(playerId, record)) {
@@ -157,7 +201,8 @@ public final class MuteService implements AutoCloseable {
                 if (closed.get()) {
                     return;
                 }
-                active.put(record.playerId(), record);
+                if (shared != null) shared.changed(record.playerId());
+                else active.put(record.playerId(), record);
                 success.accept(record);
             } catch (Throwable exception) {
                 failure.accept(exception);
@@ -167,6 +212,12 @@ public final class MuteService implements AutoCloseable {
 
     public void applyRemote(MuteRecord record) {
         if (closed.get() || record.activeAt(System.currentTimeMillis())) {
+            return;
+        }
+        // The origin committed before notifying Velocity. Replaying older packets into
+        // the shared table could resurrect an expired or removed mute.
+        if (shared != null) {
+            shared.changed(record.playerId());
             return;
         }
         active.put(record.playerId(), record);
@@ -386,8 +437,9 @@ public final class MuteService implements AutoCloseable {
         }
         try (Connection connection = database.open(dataFolder);
              PreparedStatement statement = connection.prepareStatement(
-                     "DELETE FROM fxchat_mutes WHERE player_uuid = ?")) {
+                     "DELETE FROM fxchat_mutes WHERE player_uuid = ? AND expires_at <> 0 AND expires_at <= ?")) {
             statement.setString(1, playerId.toString());
+            statement.setLong(2, System.currentTimeMillis());
             statement.executeUpdate();
         } catch (SQLException exception) {
             warning.accept("Could not remove expired mute for " + playerId + ": " + exception.getMessage());
@@ -417,7 +469,7 @@ public final class MuteService implements AutoCloseable {
         });
     }
 
-    private static MuteRecord readRecord(ResultSet result) throws SQLException {
+    static MuteRecord readRecord(ResultSet result) throws SQLException {
         return new MuteRecord(
                 UUID.fromString(result.getString("player_uuid")),
                 result.getString("player_name"),
@@ -431,6 +483,11 @@ public final class MuteService implements AutoCloseable {
     @Override
     public void close() {
         if (closed.compareAndSet(false, true)) {
+            retryTask.cancel();
+            retryTask = SchedulerFacade.CancellableTask.NOOP;
+            sharedPollTask.cancel();
+            sharedPollTask = SchedulerFacade.CancellableTask.NOOP;
+            if (shared != null) shared.close();
             expiredCleanupTask.cancel();
             expiredCleanupTask = SchedulerFacade.CancellableTask.NOOP;
             ready.set(false);

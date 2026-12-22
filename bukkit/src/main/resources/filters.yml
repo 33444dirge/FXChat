@@ -1,4 +1,6 @@
 enabled: true
+# replace 保留打码发送，self-only 仅本人看到命中的聊天原文。各子服应使用相同词库。
+chat-action: replace
 replacement: "*"
 
 # Toggle filtering by input surface.

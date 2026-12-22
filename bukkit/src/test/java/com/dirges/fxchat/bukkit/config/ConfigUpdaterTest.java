@@ -62,6 +62,42 @@ class ConfigUpdaterTest {
     }
 
     @Test
+    void existingFiltersGetOnlyCompatibleDefaultAndNeverLoseCustomRules() throws Exception {
+        Path file = directory.resolve("filters.yml");
+        Files.writeString(file, "enabled: false\nwords: [custom]\nregex-words: ['^one$']\n");
+        String defaults = Files.readString(Path.of("src/main/resources/filters.yml"));
+        assertTrue(update(file, defaults));
+        var yaml = YamlConfiguration.loadConfiguration(file.toFile());
+        assertEquals("replace", yaml.getString("chat-action"));
+        assertFalse(yaml.getBoolean("enabled"));
+        assertEquals(List.of("custom"), yaml.getStringList("words"));
+        assertEquals(List.of("^one$"), yaml.getStringList("regex-words"));
+        String upgraded = Files.readString(file);
+        assertTrue(upgraded.contains("仅本人"));
+        Files.writeString(file, upgraded.replace("chat-action: replace", "chat-action: self-only"));
+        assertFalse(update(file, defaults));
+        assertEquals("self-only", YamlConfiguration.loadConfiguration(file.toFile()).getString("chat-action"));
+    }
+
+    @Test
+    void shadowMuteIsAddedOnceAndCanBeTurnedOff() throws Exception {
+        Path file = directory.resolve("config.yml");
+        Files.writeString(file, "# keep me\nchat:\n  cooldown-ms: 321\n");
+        String defaults = Files.readString(Path.of("src/main/resources/config.yml"));
+        assertTrue(update(file, defaults));
+        String upgraded = Files.readString(file);
+        assertTrue(upgraded.contains("# keep me"));
+        assertTrue(upgraded.contains("个人禁言"));
+        assertTrue(upgraded.contains("shadow-mute: true"));
+        SettingsLoader loader = new SettingsLoader(directory.toFile(), "test", ignored -> {});
+        assertEquals(321L, loader.load().cooldownMillis());
+        assertTrue(loader.load().shadowMute());
+        Files.writeString(file, upgraded.replace("shadow-mute: true", "shadow-mute: false"));
+        assertFalse(update(file, defaults));
+        assertFalse(loader.load().shadowMute());
+    }
+
+    @Test
     void preservesAlternativeValueTypesAndWholeLists() throws Exception {
         Path file = directory.resolve("lang.yml");
         String original = "message: custom text\nactions: []\n";

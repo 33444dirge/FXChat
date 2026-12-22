@@ -16,6 +16,9 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.EnumSet;
 import java.util.Locale;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Consumer;
+import java.util.function.Function;
 
 public final class MessageRenderer {
     private static final String PLAYER_TAG = "fxchat_player";
@@ -28,10 +31,17 @@ public final class MessageRenderer {
     private final MiniMessage miniMessage = MiniMessage.miniMessage();
     private final PapiHook papi;
     private final ChatFunctionService functions;
+    private final Consumer<String> warning;
+    private final Set<String> warnedFormats = ConcurrentHashMap.newKeySet();
 
     public MessageRenderer(PapiHook papi, ChatFunctionService functions) {
+        this(papi, functions, ignored -> { });
+    }
+
+    public MessageRenderer(PapiHook papi, ChatFunctionService functions, Consumer<String> warning) {
         this.papi = papi;
         this.functions = functions;
+        this.warning = warning;
     }
 
     public RenderedMessage render(
@@ -46,6 +56,15 @@ public final class MessageRenderer {
                 prepared.expansion().mentionAll(),
                 prepared.expansion().showcases()
         );
+    }
+
+    /** Only expand the server's template. The body must not invoke functions, PAPI or MiniMessage. */
+    public Component renderLiteral(Player player, Settings settings, Settings.ChannelSettings channel, String body) {
+        return renderFormat(player, settings, channel.id(), resolveFormat(player, channel), Component.text(body), null);
+    }
+
+    public Component renderPrivateLiteral(Player player, Settings settings, String targetName, String body) {
+        return renderFormat(player, settings, "private", settings.privateSenderFormat(), Component.text(body), targetName);
     }
 
     public PrivateRenderedMessage renderPrivate(
@@ -175,10 +194,12 @@ public final class MessageRenderer {
             Component body,
             String targetName
     ) {
-        String format = miniMessageFormat(formatTemplate);
-        if (papi != null) {
-            format = papi.expand(player, format);
-        }
+        Function<String, String> placeholders = papi == null ? Function.identity() : text -> papi.expand(player, text);
+        String format = FormatConditions.expand(miniMessageFormat(formatTemplate), placeholders, () -> {
+            if (warnedFormats.add(channel)) {
+                warning.accept("Invalid if-not-empty block in the format for FXChat channel '" + channel + "'.");
+            }
+        });
         format = MessageColorParser.convert(format);
 
         TagResolver formatResolvers = TagResolver.builder()

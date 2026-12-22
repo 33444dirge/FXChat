@@ -5,6 +5,7 @@ import com.dirges.fxchat.bukkit.scheduler.SchedulerFacade;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import org.bukkit.configuration.file.FileConfiguration;
 import org.bukkit.configuration.file.YamlConfiguration;
 
 import java.io.File;
@@ -19,9 +20,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Collection;
 import java.util.Comparator;
-import java.util.Collections;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.regex.Matcher;
@@ -37,11 +35,20 @@ public final class ChatFilterService implements AutoCloseable {
     private final SchedulerFacade scheduler;
     private final File file;
     private final Consumer<String> warning;
-    private final AtomicReference<List<Settings.FilterRule>> local = new AtomicReference<>(List.of());
-    private final AtomicReference<List<Settings.FilterRule>> cloud = new AtomicReference<>(List.of());
-    private final AtomicLong generation = new AtomicLong();
-    private final AtomicBoolean closed = new AtomicBoolean();
-    private volatile Targets targets = Targets.DISABLED;
+    private final AtomicReference<Rules> rules = new AtomicReference<>(Rules.DISABLED);
+    private final Object cacheWrites = new Object();
+
+    public record Check(boolean matched, boolean selfOnly, String filtered) { }
+
+    private record CloudSource(List<String> urls, List<String> ignored, String replacement) { }
+    private record Rules(Targets targets, boolean selfOnly, List<Settings.FilterRule> local,
+                         CloudSource source, List<Settings.FilterRule> cloud) {
+        static final Rules DISABLED = new Rules(Targets.DISABLED, false, List.of(), null, List.of());
+
+        Rules withCloud(List<Settings.FilterRule> updated) {
+            return new Rules(targets, selfOnly, local, source, updated);
+        }
+    }
 
     public ChatFilterService(SchedulerFacade scheduler, File file, Consumer<String> warning) {
         this.scheduler = scheduler;
@@ -50,52 +57,58 @@ public final class ChatFilterService implements AutoCloseable {
     }
 
     public void update(List<Settings.FilterRule> localRules) {
-        local.set(List.copyOf(localRules));
-        long currentGeneration = generation.incrementAndGet();
-        YamlConfiguration config = YamlConfiguration.loadConfiguration(file);
+        update(localRules, YamlConfiguration.loadConfiguration(file));
+    }
+
+    public void update(List<Settings.FilterRule> localRules, FileConfiguration config) {
+        String action = config.getString("chat-action", "replace").trim();
+        boolean selfOnly = "self-only".equalsIgnoreCase(action);
+        if (!selfOnly && !"replace".equalsIgnoreCase(action)) {
+            warning.accept("Invalid filters.yml chat-action '" + action + "', using replace.");
+        }
         boolean enabled = config.getBoolean("enabled", false);
-        targets = enabled ? new Targets(
+        Targets targets = enabled ? new Targets(
                 config.getBoolean("targets.chat", true),
                 config.getBoolean("targets.sign.enabled", config.getBoolean("targets.sign", true)),
                 config.getBoolean("targets.anvil.enabled", config.getBoolean("targets.anvil", true)),
                 config.getString("targets.sign.replacement", config.getString("replacement", "*")),
                 config.getString("targets.anvil.replacement", config.getString("replacement", "*"))
         ) : Targets.DISABLED;
-        if (!enabled || !config.getBoolean("cloud.enabled", false)) {
-            cloud.set(List.of());
-            return;
-        }
-        String replacement = config.getString("replacement", "***");
-        List<String> urls = config.getStringList("cloud.urls");
-        List<String> ignored = config.getStringList("cloud.ignored");
-        scheduler.runAsync(() -> refresh(currentGeneration, urls, ignored, replacement));
+        CloudSource source = enabled && config.getBoolean("cloud.enabled", false)
+                ? new CloudSource(List.copyOf(config.getStringList("cloud.urls")),
+                List.copyOf(config.getStringList("cloud.ignored")), config.getString("replacement", "***")) : null;
+        Rules previous = rules.get();
+        Rules next = new Rules(targets, selfOnly && targets.chat(), List.copyOf(localRules), source,
+                source != null && source.equals(previous.source()) ? previous.cloud() : List.of());
+        rules.set(next);
+        if (source != null) scheduler.runAsync(() -> refresh(next));
     }
 
     public String filterChat(String message) {
-        return targets.chat() ? filter(message) : message;
+        return filterChatPreservingMatches(message, List.of(), List.of());
     }
 
-    /** Filters chat while preserving complete online player IDs for the mention resolver. */
     public String filterChatPreservingPlayerNames(String message, Collection<String> playerNames) {
         return filterChatPreservingMatches(message, playerNames, List.of());
     }
 
-    /** Filters chat without modifying complete online player IDs or configured function triggers. */
     public String filterChatPreservingMatches(
             String message, Collection<String> playerNames, Collection<Pattern> protectedPatterns
     ) {
-        if (!targets.chat() || message == null || message.isEmpty() || playerNames == null || playerNames.isEmpty()) {
-            if (!targets.chat() || message == null || message.isEmpty() || protectedPatterns == null || protectedPatterns.isEmpty()) {
-                return filterChat(message);
-            }
+        return checkChat(message, playerNames, protectedPatterns).filtered();
+    }
+
+    public Check checkChat(String message, Collection<String> playerNames, Collection<Pattern> protectedPatterns) {
+        Rules current = rules.get();
+        if (!current.targets().chat() || message == null || message.isEmpty()) {
+            return new Check(false, false, message);
         }
         List<Range> ranges = new ArrayList<>();
         String names = (playerNames == null ? List.<String>of() : playerNames).stream()
                 .filter(name -> name != null && !name.isBlank())
                 .sorted(Comparator.comparingInt(String::length).reversed())
                 .map(Pattern::quote)
-                .reduce((left, right) -> left + "|" + right)
-                .orElse("");
+                .collect(java.util.stream.Collectors.joining("|"));
         if (!names.isBlank()) {
             Matcher namesMatcher = Pattern.compile("(?<![A-Za-z0-9_])(?:" + names + ")(?![A-Za-z0-9_])",
                     Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE).matcher(message);
@@ -105,57 +118,86 @@ public final class ChatFilterService implements AutoCloseable {
             Matcher matcher = pattern.matcher(message);
             while (matcher.find()) ranges.add(new Range(matcher.start(), matcher.end()));
         }
-        if (ranges.isEmpty()) {
-            return filterChat(message);
-        }
-        Collections.sort(ranges, Comparator.comparingInt(Range::start));
+        if (ranges.isEmpty()) return filter(current, message, null);
+        ranges.sort(Comparator.comparingInt(Range::start));
         StringBuilder result = new StringBuilder(message.length());
         int end = 0;
+        boolean matched = false;
         for (Range range : ranges) {
             if (range.end() <= end) continue;
             int start = Math.max(end, range.start());
-            result.append(filter(message.substring(end, start)));
+            if (start > end) {
+                Check part = filter(current, message.substring(end, start), null);
+                result.append(part.filtered());
+                matched |= part.matched();
+            }
             result.append(message, start, range.end());
             end = range.end();
         }
-        result.append(filter(message.substring(end)));
-        return result.toString();
+        if (end < message.length()) {
+            Check part = filter(current, message.substring(end), null);
+            result.append(part.filtered());
+            matched |= part.matched();
+        }
+        return new Check(matched, matched && current.selfOnly(), result.toString());
     }
 
     public String filterSign(String message) {
-        return targets.sign() ? filter(message, targets.signReplacement()) : message;
+        Rules current = rules.get();
+        return current.targets().sign() ? filter(current, message, current.targets().signReplacement()).filtered() : message;
     }
 
     public String filterAnvil(String message) {
-        return targets.anvil() ? filter(message, targets.anvilReplacement()) : message;
+        Rules current = rules.get();
+        return current.targets().anvil() ? filter(current, message, current.targets().anvilReplacement()).filtered() : message;
     }
 
-    private String filter(String message) {
-        return filter(message, null);
+    private static Check filter(Rules current, String message, String replacement) {
+        Check local = apply(message, current.local(), replacement);
+        Check cloud = apply(local.filtered(), current.cloud(), replacement);
+        boolean matched = local.matched() || cloud.matched();
+        return new Check(matched, matched && current.selfOnly(), cloud.filtered());
     }
 
-    private String filter(String message, String replacement) {
-        return apply(apply(message, local.get(), replacement), cloud.get(), replacement);
-    }
-
-    private void refresh(long expectedGeneration, List<String> urls, List<String> ignored, String replacement) {
+    private void refresh(Rules expected) {
+        CloudSource source = expected.source();
         List<String> words = new ArrayList<>();
-        for (String url : urls) {
+        // Warm the first snapshot from disk before waiting for network timeouts.
+        if (expected.cloud().isEmpty()) {
+            for (String url : source.urls()) {
+                File cache = cacheFile(url);
+                if (!cache.isFile()) continue;
+                try {
+                    words.addAll(parseWords(Files.readString(cache.toPath()), source.ignored()));
+                } catch (Exception failure) {
+                    warning.accept("Could not load cached chat filter: " + failure.getMessage());
+                }
+            }
+            Rules warm = expected.withCloud(compile(words, source.replacement()));
+            if (!rules.compareAndSet(expected, warm)) return;
+            expected = warm;
+            words.clear();
+        }
+        for (String url : source.urls()) {
+            if (rules.get() != expected) return;
             try {
-                words.addAll(readWords(url, ignored));
+                words.addAll(readWords(url, source.ignored(), expected));
             } catch (Exception exception) {
                 warning.accept("Could not refresh cloud chat filter " + url + ": " + exception.getMessage());
             }
         }
-        if (!closed.get() && generation.get() == expectedGeneration) {
-            cloud.set(compile(words, replacement));
-        }
+        rules.compareAndSet(expected, expected.withCloud(compile(words, source.replacement())));
     }
 
-    private List<String> readWords(String url, List<String> ignored) throws Exception {
-        File cache = new File(new File(file.getParentFile(), "filter-cache"), cacheName(url));
+    private File cacheFile(String url) {
+        return new File(new File(file.getParentFile(), "filter-cache"), cacheName(url));
+    }
+
+    private List<String> readWords(String url, List<String> ignored, Rules expected) throws Exception {
+        File cache = cacheFile(url);
         Exception failure = null;
         for (int attempt = 0; attempt < 3; attempt++) {
+            if (rules.get() != expected) return List.of();
             try {
                 HttpRequest request = HttpRequest.newBuilder(URI.create(url))
                         .header("Accept", "application/json")
@@ -166,8 +208,11 @@ public final class ChatFilterService implements AutoCloseable {
                     throw new IllegalStateException("HTTP " + response.statusCode());
                 }
                 List<String> words = parseWords(response.body(), ignored);
-                Files.createDirectories(cache.toPath().getParent());
-                Files.writeString(cache.toPath(), response.body(), StandardCharsets.UTF_8);
+                synchronized (cacheWrites) {
+                    if (rules.get() != expected) return List.of();
+                    Files.createDirectories(cache.toPath().getParent());
+                    Files.writeString(cache.toPath(), response.body(), StandardCharsets.UTF_8);
+                }
                 return words;
             } catch (Exception exception) {
                 failure = exception;
@@ -211,29 +256,28 @@ public final class ChatFilterService implements AutoCloseable {
         return List.copyOf(rules);
     }
 
-    private static String apply(String message, List<Settings.FilterRule> rules, String replacementOverride) {
+    private static Check apply(String message, List<Settings.FilterRule> rules, String replacementOverride) {
         String result = message;
+        boolean matched = false;
         for (Settings.FilterRule rule : rules) {
             Matcher matcher = rule.pattern().matcher(result);
-            StringBuffer replacement = new StringBuffer(result.length());
-            Settings.FilterRule effectiveRule = replacementOverride == null
-                    ? rule
-                    : new Settings.FilterRule(rule.pattern(), replacementOverride);
-            while (matcher.find()) {
-                matcher.appendReplacement(replacement, Matcher.quoteReplacement(effectiveRule.replacementFor(matcher.group())));
-            }
+            if (!matcher.find()) continue;
+            matched = true;
+            StringBuilder replacement = new StringBuilder(result.length());
+            Settings.FilterRule effective = replacementOverride == null
+                    ? rule : new Settings.FilterRule(rule.pattern(), replacementOverride);
+            do {
+                matcher.appendReplacement(replacement, Matcher.quoteReplacement(effective.replacementFor(matcher.group())));
+            } while (matcher.find());
             matcher.appendTail(replacement);
             result = replacement.toString();
         }
-        return result;
+        return new Check(matched, false, result);
     }
 
     @Override
     public void close() {
-        closed.set(true);
-        local.set(List.of());
-        cloud.set(List.of());
-        targets = Targets.DISABLED;
+        rules.set(Rules.DISABLED);
     }
 
     private record Targets(boolean chat, boolean sign, boolean anvil, String signReplacement, String anvilReplacement) {

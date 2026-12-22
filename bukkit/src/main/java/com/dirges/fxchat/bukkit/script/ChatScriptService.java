@@ -123,19 +123,19 @@ public final class ChatScriptService implements AutoCloseable {
         this.scripts = List.copyOf(scripts);
     }
 
-    /** Called after a local chat message has been accepted and broadcast. */
-    public void trigger(Player player, String message, String channel, String server) {
-        trigger("onChat", player, message, channel, server, Map.of());
+    /** Sender feedback is also used for messages visible only to their author. */
+    public void trigger(Player player, String message, String channel, String server, boolean selfOnly) {
+        trigger("onChat", player, message, channel, server, Map.of(), selfOnly);
     }
 
     public void triggerPrivateSent(
-            Player player, String targetName, String message, String server, String channel
+            Player player, String targetName, String message, String server, String channel, boolean selfOnly
     ) {
         trigger("onPrivateSent", player, message, channel, server, Map.of(
                 "target", targetName,
                 "targetName", targetName,
                 "direction", "sent"
-        ));
+        ), selfOnly);
     }
 
     public void triggerPrivateReceived(
@@ -145,7 +145,7 @@ public final class ChatScriptService implements AutoCloseable {
                 "sender", senderName,
                 "senderName", senderName,
                 "direction", "received"
-        ));
+        ), false);
     }
 
     public void triggerChannelSwitch(
@@ -158,7 +158,7 @@ public final class ChatScriptService implements AutoCloseable {
                 "from", fromChannel,
                 "to", toChannel,
                 "privateChannel", privateChannel
-        ));
+        ), false);
     }
 
     private void trigger(
@@ -167,7 +167,8 @@ public final class ChatScriptService implements AutoCloseable {
             String message,
             String channel,
             String server,
-            Map<String, ?> extra
+            Map<String, ?> extra,
+            boolean selfOnly
     ) {
         if (closed || message == null || channel == null) {
             return;
@@ -181,7 +182,7 @@ public final class ChatScriptService implements AutoCloseable {
                 return;
             }
             for (ScriptFile script : currentScripts) {
-                run(script, handlerName, player, message, channel, server, extra);
+                run(script, handlerName, player, message, channel, server, extra, selfOnly);
             }
         });
     }
@@ -193,7 +194,8 @@ public final class ChatScriptService implements AutoCloseable {
             String message,
             String channel,
             String server,
-            Map<String, ?> extra
+            Map<String, ?> extra,
+            boolean selfOnly
     ) {
         Context context = CONTEXT_FACTORY.enterContext();
         try {
@@ -203,7 +205,7 @@ public final class ChatScriptService implements AutoCloseable {
             Object rawHandler = scope.get(handlerName, scope);
             if (rawHandler instanceof Function handler) {
                 handler.call(context, scope, scope,
-                        new Object[]{event(context, scope, player, message, channel, server, extra)});
+                        new Object[]{event(context, scope, player, message, channel, server, extra, selfOnly)});
             }
         } catch (RuntimeException exception) {
             warning.accept("Chat script " + script.name() + " failed: " + exception.getMessage());
@@ -219,7 +221,8 @@ public final class ChatScriptService implements AutoCloseable {
             String message,
             String channel,
             String server,
-            Map<String, ?> extra
+            Map<String, ?> extra,
+            boolean selfOnly
     ) {
         Scriptable event = context.newObject(scope);
         Map<String, Object> variables = variables(player, message, channel, server, extra);
@@ -272,11 +275,11 @@ public final class ChatScriptService implements AutoCloseable {
             return Undefined.instance;
         }));
         event.put("command", event, function(args -> {
-            runCommand(player, argument(args, 0, ""), argument(args, 1, "player"));
+            if (!selfOnly) runCommand(player, argument(args, 0, ""), argument(args, 1, "player"));
             return Undefined.instance;
         }));
         event.put("consoleCommand", event, function(args -> {
-            runCommand(player, argument(args, 0, ""), "console");
+            if (!selfOnly) runCommand(player, argument(args, 0, ""), "console");
             return Undefined.instance;
         }));
         return event;

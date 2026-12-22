@@ -2,6 +2,8 @@ plugins {
     id("com.gradleup.shadow")
 }
 
+version = "1.2.0"
+
 dependencies {
     implementation(project(":common"))
     implementation("org.mozilla:rhino:1.7.15")
@@ -30,6 +32,7 @@ tasks.test {
 
 tasks.processResources {
     val props = mapOf("version" to project.version)
+    inputs.properties(props)
     filesMatching("plugin.yml") {
         expand(props)
     }

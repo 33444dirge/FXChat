@@ -205,7 +205,6 @@ public final class ChatService implements AutoCloseable, com.dirges.fxchat.bukki
             messages.send(sender, "private.player-not-found");
             return;
         }
-        leaveExternalChat.accept(sender);
         sendPrivateMessage(sender, target, rawMessage);
     }
 
@@ -274,12 +273,41 @@ public final class ChatService implements AutoCloseable, com.dirges.fxchat.bukki
             messages.send(sender, "private.no-reply");
             return;
         }
-        leaveExternalChat.accept(sender);
         sendPrivateMessage(sender, new PlayerSessionManager.OnlinePlayer(target.id(), target.name()), rawMessage);
     }
 
     public void handleChat(Player player, String rawMessage) {
-        handleChat(player, rawMessage, null);
+        handleChat(player, rawMessage, false);
+    }
+
+    public MuteService.PersonalMute personalMute(UUID senderId) {
+        return muteService.personal(senderId);
+    }
+
+    public void reportPendingMuteCheck(Player player) {
+        if (!closed.get() && player.isOnline()) messages.send(player, "chat.checking-status");
+    }
+
+    public void handleChat(Player player, String rawMessage, boolean shadowAtReceipt) {
+        if (rawMessage != null) handleIncoming(player, prepareIncoming(rawMessage), shadowAtReceipt);
+    }
+
+    public record Incoming(String message, String prefixChannel, ChatFilterService.Check check) {
+        public boolean selfOnly() { return check != null && check.selfOnly(); }
+    }
+
+    // AsyncChatEvent and entity delivery share the same stripped text and immutable decision.
+    public Incoming prepareIncoming(String raw) {
+        Settings current = settings;
+        String prefix = current.globalPrefix();
+        String channel = !prefix.isEmpty() && raw.startsWith(prefix)
+                ? current.resolveChannel(current.prefixChannel()) : null;
+        String message = channel == null ? raw : raw.substring(prefix.length()).stripLeading();
+        return new Incoming(message, channel, message.length() > current.maxMessageLength() ? null : checkChat(message));
+    }
+
+    private ChatFilterService.Check checkChat(String message) {
+        return filters.checkChat(message, sessions.onlineNameIndex().keySet(), functions.customFunctionPatterns());
     }
 
     public void handleSudo(
@@ -326,7 +354,7 @@ public final class ChatService implements AutoCloseable, com.dirges.fxchat.bukki
             return;
         }
         sessions.runAt(target.id(), scheduler, targetPlayer ->
-                sendPublicMessage(targetPlayer, channelId, rawMessage));
+                    handleIncoming(targetPlayer, new Incoming(rawMessage, channelId, null), false));
     }
 
     public boolean isCustomChannel(String id) { return customChannel(id) != null; }
@@ -404,11 +432,11 @@ public final class ChatService implements AutoCloseable, com.dirges.fxchat.bukki
                     Map.of("channel", activeChannel(player)));
             return;
         }
-        handleChat(player, rawMessage, channel.id());
+        handleIncoming(player, new Incoming(rawMessage, channel.id(), null), false);
     }
 
-    private void handleChat(Player player, String rawMessage, String forcedChannel) {
-        if (closed.get() || !player.isOnline() || rawMessage == null) {
+    public void handleIncoming(Player player, Incoming input, boolean shadowAtReceipt) {
+        if (closed.get() || !player.isOnline() || input.message() == null) {
             return;
         }
         Settings current = settings;
@@ -416,28 +444,13 @@ public final class ChatService implements AutoCloseable, com.dirges.fxchat.bukki
             messages.send(player, "chat.no-permission");
             return;
         }
-        if (isMuted(player)) {
+        Delivery delivery = deliveryFor(player, current, shadowAtReceipt);
+        if (delivery == Delivery.BLOCKED) {
             return;
         }
-        leaveExternalChat.accept(player);
-
-        String channelId = forcedChannel == null
-                ? sessions.selectedChannel(player.getUniqueId(), current.defaultChannel())
-                : forcedChannel;
-        String message = rawMessage;
-        boolean prefixChannelSelected = false;
-        if (forcedChannel == null && !current.globalPrefix().isEmpty() && message.startsWith(current.globalPrefix())) {
-            String prefixChannel = current.resolveChannel(current.prefixChannel());
-            if (prefixChannel != null) {
-                channelId = prefixChannel;
-                prefixChannelSelected = true;
-                message = message.length() > current.globalPrefix().length()
-                        ? message.substring(current.globalPrefix().length()).stripLeading()
-                        : "";
-            }
-        }
-
-        if (forcedChannel == null && !prefixChannelSelected) {
+        String channelId = input.prefixChannel();
+        if (channelId == null) {
+            channelId = sessions.selectedChannel(player.getUniqueId(), current.defaultChannel());
             PlayerSessionManager.OnlinePlayer privateTarget = sessions.privateTarget(player.getUniqueId());
             if (privateTarget != null) {
                 PlayerSessionManager.OnlinePlayer currentTarget = sessions.onlineNameIndex()
@@ -447,31 +460,16 @@ public final class ChatService implements AutoCloseable, com.dirges.fxchat.bukki
                     messages.send(player, "private.player-not-found");
                     return;
                 }
-                sendPrivateMessage(player, currentTarget, message);
+                sendPrivateMessageChecked(player, currentTarget, input.message(), current, delivery, input.check());
                 return;
             }
         }
 
-        sendPublicMessageChecked(player, channelId, message);
+        sendPublicMessageChecked(player, channelId, input.message(), current, delivery, input.check());
     }
 
-    private void sendPublicMessage(Player player, String channelId, String rawMessage) {
-        if (closed.get() || !player.isOnline() || rawMessage == null) {
-            return;
-        }
-        if (!player.hasPermission("fxchat.chat")) {
-            messages.send(player, "chat.no-permission");
-            return;
-        }
-        if (isMuted(player)) {
-            return;
-        }
-        leaveExternalChat.accept(player);
-        sendPublicMessageChecked(player, channelId, rawMessage);
-    }
-
-    private void sendPublicMessageChecked(Player player, String channelId, String rawMessage) {
-        Settings current = settings;
+    private void sendPublicMessageChecked(Player player, String channelId, String rawMessage,
+                                          Settings current, Delivery delivery, ChatFilterService.Check checked) {
         long processingStarted = current.debug() ? System.nanoTime() : 0L;
         Settings.ChannelSettings channel = current.channel(channelId);
         if (channel == null) {
@@ -499,20 +497,25 @@ public final class ChatService implements AutoCloseable, com.dirges.fxchat.bukki
             return;
         }
 
-        FXChatSendEvent event = new FXChatSendEvent(player, channel.id(), rawMessage);
-        Bukkit.getPluginManager().callEvent(event);
-        if (event.isCancelled()) {
-            return;
-        }
-        String eventChannel = current.resolveChannel(event.getChannel());
-        channel = current.channel(eventChannel);
-        if (channel == null) {
-            messages.send(player, "chat.channel-not-found");
-            return;
-        }
-        if (!channel.permission().isBlank() && !player.hasPermission(channel.permission())) {
-            messages.send(player, "chat.channel-no-permission");
-            return;
+        String message = rawMessage;
+        ChatFilterService.Check check = checked != null ? checked : checkChat(message);
+        // Only publish messages that can actually be delivered to other players.
+        if (delivery == Delivery.NORMAL && !check.selfOnly()) {
+            FXChatSendEvent event = new FXChatSendEvent(player, channel.id(), rawMessage);
+            Bukkit.getPluginManager().callEvent(event);
+            if (event.isCancelled()) {
+                return;
+            }
+            channel = current.channel(current.resolveChannel(event.getChannel()));
+            if (channel == null) {
+                messages.send(player, "chat.channel-not-found");
+                return;
+            }
+            if (!channel.permission().isBlank() && !player.hasPermission(channel.permission())) {
+                messages.send(player, "chat.channel-no-permission");
+                return;
+            }
+            message = event.getMessage();
         }
         RegisteredChannel custom = customChannel(channel.id());
         String senderGroup = custom == null ? null : group(custom, player.getUniqueId());
@@ -524,7 +527,6 @@ public final class ChatService implements AutoCloseable, com.dirges.fxchat.bukki
             messages.send(player, "chat.channel-no-permission");
             return;
         }
-        String message = event.getMessage();
         if (message == null || message.isBlank()) {
             return;
         }
@@ -532,21 +534,33 @@ public final class ChatService implements AutoCloseable, com.dirges.fxchat.bukki
             messages.send(player, "chat.message-too-long");
             return;
         }
+        if (!message.equals(rawMessage)) check = checkChat(message);
+        if (check.selfOnly()) {
+            player.sendMessage(renderer.renderLiteral(player, current, channel, message));
+            logFiltered(player, channel.id(), check.filtered());
+            return;
+        }
+        leaveExternalChat.accept(player);
         if (!tryAcquireCooldown(player.getUniqueId(), current.cooldownMillis())) {
             messages.send(player, "chat.slow-down");
             return;
         }
 
-        message = filters.filterChatPreservingMatches(
-                message, sessions.onlineNameIndex().keySet(), functions.customFunctionPatterns());
+        message = check.filtered();
         if (!tryRecordMessage(player.getUniqueId(), message, current.antiRepeatWindowMillis(),
                 current.antiRepeatSimilarity())) {
             messages.send(player, "chat.repeated-message");
             return;
         }
-        PlayerSnapshot snapshot = snapshot(player);
         MessageRenderer.RenderedMessage rendered = renderer.render(player, current, channel, message, false);
         Component component = rendered.component();
+        if (delivery == Delivery.SELF_ONLY) {
+            player.sendMessage(component);
+            logShadow(player, channel.id(), message);
+            scripts.trigger(player, message, channel.id(), current.serverName(), true);
+            return;
+        }
+        PlayerSnapshot snapshot = snapshot(player);
         UUID messageId = UUID.randomUUID();
         long preparedNanos = current.debug() ? System.nanoTime() - processingStarted : 0L;
         String deliveredChannelId = channel.id();
@@ -605,7 +619,7 @@ public final class ChatService implements AutoCloseable, com.dirges.fxchat.bukki
             );
             transport.send(player, packet);
         }
-        scripts.trigger(player, message, channel.id(), current.serverName());
+        scripts.trigger(player, message, channel.id(), current.serverName(), false);
     }
 
     public void receiveRemote(ChatPacket packet) {
@@ -689,6 +703,7 @@ public final class ChatService implements AutoCloseable, com.dirges.fxchat.bukki
     }
 
     public void removePlayer(UUID playerId) {
+        muteService.quit(playerId);
         cooldowns.remove(playerId);
         lastMessages.remove(playerId);
         functions.removePlayer(playerId);
@@ -720,18 +735,24 @@ public final class ChatService implements AutoCloseable, com.dirges.fxchat.bukki
             messages.send(sender, "chat.no-permission");
             return;
         }
-        if (isMuted(sender)) {
-            return;
+        Settings current = settings;
+        Delivery delivery = deliveryFor(sender, current, false);
+        if (delivery != Delivery.BLOCKED) {
+            sendPrivateMessageChecked(sender, target, rawMessage, current, delivery, null);
         }
+    }
+
+    private void sendPrivateMessageChecked(Player sender, PlayerSessionManager.OnlinePlayer target,
+                                           String rawMessage, Settings current, Delivery delivery, ChatFilterService.Check checked) {
         if (target.id().equals(sender.getUniqueId())) {
             messages.send(sender, "private.self");
             return;
         }
-        if (ignoreService.ignores(target.id(), sender.getUniqueId())) {
+        if (delivery == Delivery.NORMAL && ignoreService.ignores(target.id(), sender.getUniqueId())) {
             messages.send(sender, "private.player-ignored");
             return;
         }
-        if (!sessions.isLocal(target.id()) && !settings.proxyEnabled()) {
+        if (!sessions.isLocal(target.id()) && !current.proxyEnabled()) {
             messages.send(sender, "private.player-not-found");
             return;
         }
@@ -739,13 +760,18 @@ public final class ChatService implements AutoCloseable, com.dirges.fxchat.bukki
             messages.send(sender, "private.usage");
             return;
         }
-        Settings current = settings;
         if (rawMessage.length() > current.maxMessageLength()) {
             messages.send(sender, "chat.message-too-long");
             return;
         }
-        String message = filters.filterChatPreservingMatches(
-                rawMessage, sessions.onlineNameIndex().keySet(), functions.customFunctionPatterns());
+        ChatFilterService.Check check = checked != null ? checked : checkChat(rawMessage);
+        if (check.selfOnly()) {
+            sender.sendMessage(renderer.renderPrivateLiteral(sender, current, target.name(), rawMessage));
+            logFiltered(sender, current.privateChannel() + " -> " + target.name(), check.filtered());
+            return;
+        }
+        leaveExternalChat.accept(sender);
+        String message = check.filtered();
         if (message.isBlank()) {
             return;
         }
@@ -766,12 +792,18 @@ public final class ChatService implements AutoCloseable, com.dirges.fxchat.bukki
                 false
         );
         Component senderComponent = rendered.senderComponent();
+        replyTargets.put(sender.getUniqueId(), new ReplyTarget(target.id(), target.name()));
+        if (delivery == Delivery.SELF_ONLY) {
+            sender.sendMessage(senderComponent);
+            logShadow(sender, current.privateChannel() + " -> " + target.name(), message);
+            scripts.triggerPrivateSent(sender, target.name(), message, current.serverName(), current.privateChannel(), true);
+            return;
+        }
         Component receiverComponent = rendered.receiverComponent();
         Component spyComponent = rendered.spyComponent();
         UUID messageId = UUID.randomUUID();
         seenMessages.markIfNew(messageId);
         String senderName = sender.getName();
-        replyTargets.put(sender.getUniqueId(), new ReplyTarget(target.id(), target.name()));
         sessions.runAt(target.id(), scheduler, targetPlayer -> {
             targetPlayer.sendMessage(receiverComponent);
             functions.notifyMention(
@@ -806,7 +838,7 @@ public final class ChatService implements AutoCloseable, com.dirges.fxchat.bukki
             ));
         }
         scripts.triggerPrivateSent(
-                sender, target.name(), message, current.serverName(), current.privateChannel());
+                sender, target.name(), message, current.serverName(), current.privateChannel(), false);
     }
 
     private void sendPrivateSpyMessage(
@@ -915,24 +947,48 @@ public final class ChatService implements AutoCloseable, com.dirges.fxchat.bukki
         return result.toString();
     }
 
-    private boolean isMuted(Player player) {
+    private enum Delivery { NORMAL, SELF_ONLY, BLOCKED }
+
+    private void logFiltered(Player sender, String destination, String masked) {
+        plugin.getLogger().info("[WordFilter] " + sender.getName() + " [" + destination + "] "
+                + masked.replace('\r', ' ').replace('\n', ' '));
+    }
+
+    private void logShadow(Player sender, String destination, String filteredMessage) {
+        plugin.getLogger().info("[ShadowMute] " + sender.getName() + " [" + destination + "] "
+                + filteredMessage.replace('\r', ' ').replace('\n', ' '));
+    }
+
+    private Delivery deliveryFor(Player player, Settings current, boolean shadowAtReceipt) {
         GlobalMuteRecord global = muteService.global();
         if (global != null) {
             messages.send(player, "muteall.muted", Map.of(
                     "reason", global.reason(),
                     "remaining", MuteService.remaining(global.expiresAt(), System.currentTimeMillis())
             ));
-            return true;
+            return Delivery.BLOCKED;
         }
-        MuteRecord record = muteService.active(player.getUniqueId());
+        // Expiry between AsyncChatEvent and the entity task must not publish a suppressed message.
+        if (shadowAtReceipt) {
+            return Delivery.SELF_ONLY;
+        }
+        MuteService.PersonalMute personal = personalMute(player.getUniqueId());
+        if (personal.pending()) {
+            reportPendingMuteCheck(player);
+            return Delivery.BLOCKED;
+        }
+        MuteRecord record = personal.record();
         if (record == null) {
-            return false;
+            return Delivery.NORMAL;
+        }
+        if (current.shadowMute()) {
+            return Delivery.SELF_ONLY;
         }
         messages.send(player, "mute.muted", Map.of(
                 "reason", record.reason(),
                 "remaining", MuteService.remaining(record, System.currentTimeMillis())
         ));
-        return true;
+        return Delivery.BLOCKED;
     }
 
     private record ReplyTarget(UUID id, String name) {

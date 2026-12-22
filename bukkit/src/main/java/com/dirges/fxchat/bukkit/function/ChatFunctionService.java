@@ -144,6 +144,7 @@ public final class ChatFunctionService implements AutoCloseable {
         }
         if ((mentionAll && current.mentionAll().notifyEnabled())
                 || (mentionedPlayers.contains(recipient.getUniqueId())
+                && sessions.isMentionable(recipient.getUniqueId())
                 && current.mention().notifyEnabled())) {
             messages.sendActionBar(recipient, "function.mention-notify", Map.of("player", senderName));
         }
@@ -386,7 +387,8 @@ public final class ChatFunctionService implements AutoCloseable {
                 return source;
             }
             PlayerSessionManager.OnlinePlayer target = names.get(matchedName.toLowerCase(Locale.ROOT));
-            if (target != null && (config.selfMention() || !target.id().equals(sender.getUniqueId()))) {
+            if (target != null && sessions.isMentionable(target.id())
+                    && (config.selfMention() || !target.id().equals(sender.getUniqueId()))) {
                 matches.add(new MentionMatch(matcher.start(), matcher.end(), target));
             }
         }
@@ -858,9 +860,12 @@ public final class ChatFunctionService implements AutoCloseable {
                     .reduce((left, right) -> left + "|" + right)
                     .orElse("");
             String configured = template == null ? "@(?<name>(names))" : template;
+            String nameGroup = "(?<fxname>" + namesRegex + ")";
+            // An offline or hidden username must not accidentally mention a shorter matching name.
+            String wholeName = nameGroup + "(?![a-zA-Z0-9_])";
             String expression = configured.contains("(names)")
-                    ? configured.replace("(names)", "(?<fxname>" + namesRegex + ")")
-                    : "@(?<fxname>" + namesRegex + ")";
+                    ? configured.replace("(names)", configured.equals("@(?<name>(names))") ? wholeName : nameGroup)
+                    : "@" + wholeName;
             Pattern pattern;
             try {
                 pattern = Pattern.compile(expression, Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);

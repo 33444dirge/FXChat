@@ -46,6 +46,7 @@ trc:
   invalid-message: "<red>The message is invalid or too long.</red>"
 
 chat:
+  checking-status: "<yellow>Checking chat status. Message not sent. Please try again shortly.</yellow>"
   no-permission: "<red>You do not have permission to chat.</red>"
   channel-no-permission: "<red>You do not have permission to use this channel.</red>"
   channel-not-found: "<red>That chat channel does not exist.</red>"

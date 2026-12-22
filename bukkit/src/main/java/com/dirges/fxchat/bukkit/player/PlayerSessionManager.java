@@ -2,6 +2,7 @@ package com.dirges.fxchat.bukkit.player;
 
 import com.dirges.fxchat.bukkit.config.Settings;
 import com.dirges.fxchat.bukkit.scheduler.SchedulerFacade;
+import com.dirges.fxchat.common.protocol.MentionDirectoryPacket;
 import net.kyori.adventure.text.Component;
 import org.bukkit.Location;
 import org.bukkit.entity.Player;
@@ -11,7 +12,9 @@ import java.util.UUID;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
@@ -23,13 +26,19 @@ public final class PlayerSessionManager {
     private final ConcurrentHashMap<UUID, String> selectedChannels = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<UUID, OnlinePlayer> privateTargets = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<UUID, String> names = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<UUID, String> remoteNames = new ConcurrentHashMap<>();
+    private volatile Map<UUID, String> remoteNames = Map.of();
+    private volatile Set<UUID> remoteMentionable = Set.of();
+    private long remoteMentionRevision = Long.MIN_VALUE;
     private final AtomicLong directoryVersion = new AtomicLong();
     private volatile Map<String, OnlinePlayer> nameIndex = Map.of();
 
     public void join(Player player) {
+        join(player, true);
+    }
+
+    public void join(Player player, boolean mentionable) {
         UUID playerId = player.getUniqueId();
-        sessions.put(playerId, new PlayerRef(playerId, new WeakReference<>(player)));
+        sessions.put(playerId, new PlayerRef(playerId, new WeakReference<>(player), new AtomicBoolean(mentionable)));
         names.put(playerId, player.getName());
         rebuildNameIndex();
     }
@@ -37,6 +46,42 @@ public final class PlayerSessionManager {
     public void quit(UUID playerId) {
         sessions.remove(playerId);
         removeLocalState(playerId);
+        if (sessions.isEmpty()) {
+            clearRemoteMentions();
+        }
+    }
+
+    public boolean isCurrent(Player player) {
+        PlayerRef ref = sessions.get(player.getUniqueId());
+        return ref != null && ref.player().get() == player;
+    }
+
+    public boolean isMentionable(UUID playerId) {
+        PlayerRef ref = sessions.get(playerId);
+        if (ref != null) {
+            return ref.mentionable().get();
+        }
+        return remoteMentionable.contains(playerId);
+    }
+
+    public boolean updateMentionable(Player player, boolean mentionable) {
+        PlayerRef ref = sessions.get(player.getUniqueId());
+        return ref != null && ref.player().get() == player && ref.mentionable().getAndSet(mentionable) != mentionable;
+    }
+
+    public synchronized boolean updateRemoteDirectory(MentionDirectoryPacket directory, boolean allowMentions) {
+        if (directory.revision() <= remoteMentionRevision) {
+            return false;
+        }
+        remoteMentionRevision = directory.revision();
+        remoteMentionable = allowMentions ? directory.mentionable() : Set.of();
+        replaceRemoteNames(directory.players());
+        return true;
+    }
+
+    public synchronized void clearRemoteMentions() {
+        remoteMentionable = Set.of();
+        remoteMentionRevision = Long.MIN_VALUE;
     }
 
     private void removeLocalState(UUID playerId) {
@@ -86,19 +131,23 @@ public final class PlayerSessionManager {
         return directoryVersion.get();
     }
 
-    public String localName(UUID playerId) {
-        return names.get(playerId);
+    public synchronized void updateRemoteNames(Map<UUID, String> directory) {
+        // A legacy snapshot already in flight must not replace a newer confirmed directory.
+        if (remoteMentionRevision == Long.MIN_VALUE) {
+            replaceRemoteNames(directory);
+        }
     }
 
-    public void updateRemoteNames(Map<UUID, String> directory) {
-        remoteNames.clear();
+    private void replaceRemoteNames(Map<UUID, String> directory) {
+        Map<UUID, String> next = new HashMap<>();
         if (directory != null) {
             directory.forEach((id, name) -> {
                 if (id != null && name != null && !name.isBlank() && !names.containsKey(id)) {
-                    remoteNames.put(id, name);
+                    next.put(id, name);
                 }
             });
         }
+        remoteNames = Map.copyOf(next);
         rebuildNameIndex();
     }
 
@@ -202,12 +251,13 @@ public final class PlayerSessionManager {
         selectedChannels.clear();
         privateTargets.clear();
         names.clear();
-        remoteNames.clear();
+        remoteNames = Map.of();
+        clearRemoteMentions();
         nameIndex = Map.of();
         directoryVersion.incrementAndGet();
     }
 
-    private void rebuildNameIndex() {
+    private synchronized void rebuildNameIndex() {
         Map<String, OnlinePlayer> result = new HashMap<>();
         remoteNames.forEach((id, name) -> result.put(
                 name.toLowerCase(java.util.Locale.ROOT), new OnlinePlayer(id, name)));
@@ -234,7 +284,7 @@ public final class PlayerSessionManager {
         return dx * dx + dy * dy + dz * dz <= range * range;
     }
 
-    private record PlayerRef(UUID id, WeakReference<Player> player) {
+    private record PlayerRef(UUID id, WeakReference<Player> player, AtomicBoolean mentionable) {
     }
 
     public record OnlinePlayer(UUID id, String name) {

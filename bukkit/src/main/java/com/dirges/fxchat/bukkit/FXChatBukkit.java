@@ -11,6 +11,7 @@ import com.dirges.fxchat.bukkit.config.MessageService;
 import com.dirges.fxchat.bukkit.config.Settings;
 import com.dirges.fxchat.bukkit.config.SettingsLoader;
 import com.dirges.fxchat.bukkit.command.ConfigCommand;
+import com.dirges.fxchat.bukkit.command.ConfiguredCommandHelp;
 import com.dirges.fxchat.bukkit.function.ChatFunctionService;
 import com.dirges.fxchat.bukkit.function.ShowcaseStore;
 import com.dirges.fxchat.bukkit.hook.CraftEngineHook;
@@ -18,6 +19,7 @@ import com.dirges.fxchat.bukkit.hook.BlockLockerHook;
 import com.dirges.fxchat.bukkit.hook.CustomNameplatesHook;
 import com.dirges.fxchat.bukkit.hook.PapiHook;
 import com.dirges.fxchat.bukkit.hook.LandsHook;
+import com.dirges.fxchat.bukkit.hook.SuperVanishHook;
 import com.dirges.fxchat.bukkit.listener.FXChatListener;
 import com.dirges.fxchat.bukkit.moderation.MuteRecord;
 import com.dirges.fxchat.bukkit.moderation.MuteService;
@@ -31,6 +33,9 @@ import com.dirges.fxchat.bukkit.scheduler.FoliaSupport;
 import com.dirges.fxchat.bukkit.scheduler.SchedulerFacade;
 import com.dirges.fxchat.bukkit.script.ChatScriptService;
 import com.dirges.fxchat.common.protocol.ChatPacket;
+import com.dirges.fxchat.common.protocol.DirectoryPacket;
+import com.dirges.fxchat.common.protocol.MentionDirectoryPacket;
+import com.dirges.fxchat.common.protocol.MentionPacket;
 import com.dirges.fxchat.common.protocol.PrivateMessagePacket;
 import com.dirges.fxchat.common.protocol.MutePacket;
 import com.dirges.fxchat.common.protocol.SystemMessagePacket;
@@ -60,16 +65,19 @@ public final class FXChatBukkit extends JavaPlugin {
     private PlayerChannelService playerChannelService;
     private IgnoreService ignoreService;
     private MentionCompletionService mentionCompletions;
+    private SuperVanishHook superVanish;
     private BukkitProxyTransport transport;
     private CustomNameplatesHook customNameplates;
     private FXChatCommand command;
     private CommandMap commandMap;
+    private ConfiguredCommandHelp configuredCommandHelp;
     private final List<ConfigCommand> configuredCommands = new ArrayList<>();
     private volatile Settings settings;
 
     @Override
     public void onEnable() {
         FoliaSupport.detect();
+        DatabaseSettings.startDrivers();
         scheduler = new SchedulerFacade(this);
         if (!getDataFolder().isDirectory() && !getDataFolder().mkdirs() && !getDataFolder().isDirectory()) {
             throw new IllegalStateException("Could not create plugin data folder: " + getDataFolder());
@@ -101,10 +109,11 @@ public final class FXChatBukkit extends JavaPlugin {
         saveDefaultDirectoryIfMissing("filters", List.of("filters/local.txt"));
 
         updateConfigurationFiles();
-        settings = settingsLoader.load();
+        var filterConfig = settingsLoader.loadFilters();
+        settings = settingsLoader.load(filterConfig);
         getLogger().info("Chat debug logging: " + (settings.debug() ? "enabled" : "disabled"));
         chatFilters = new ChatFilterService(scheduler, new java.io.File(getDataFolder(), "filters.yml"), getLogger()::warning);
-        chatFilters.update(settings.filters());
+        chatFilters.update(settings.filters(), filterConfig);
         messages = new MessageService(getDataFolder(), getLogger()::warning);
         messages.reload(settings.language());
 
@@ -167,8 +176,7 @@ public final class FXChatBukkit extends JavaPlugin {
         mentionCompletions = new MentionCompletionService(
                 scheduler,
                 sessions,
-                functionSettings.mentionAll().enabled(),
-                functionSettings.mentionAll().keys()
+                functionSettings
         );
         ShowcaseStore showcases = new ShowcaseStore();
         functions = new ChatFunctionService(
@@ -189,10 +197,10 @@ public final class FXChatBukkit extends JavaPlugin {
                 ChatScriptService.load(new java.io.File(getDataFolder(), "scripts"), getLogger()::warning),
                 getLogger()::warning
         );
-        MessageRenderer renderer = new MessageRenderer(papi, functions);
+        MessageRenderer renderer = new MessageRenderer(papi, functions, getLogger()::warning);
 
         AtomicReference<ChatService> serviceReference = new AtomicReference<>();
-        transport = new BukkitProxyTransport(this, packet -> {
+        transport = new BukkitProxyTransport(this, (carrier, packet) -> {
             ChatService service = serviceReference.get();
             if (service == null) {
                 return;
@@ -212,10 +220,16 @@ public final class FXChatBukkit extends JavaPlugin {
                 ));
             } else if (packet instanceof SystemMessagePacket systemMessagePacket) {
                 service.receiveSystemMessage(systemMessagePacket);
+            } else if (packet instanceof DirectoryPacket directory) {
+                sessions.updateRemoteNames(directory.players());
+                mentionCompletions.refresh();
+            } else if (packet instanceof MentionDirectoryPacket directory && sessions.isCurrent(carrier)) {
+                if (sessions.updateRemoteDirectory(directory, settings().proxyEnabled())) {
+                    mentionCompletions.refresh();
+                }
+            } else if (packet == MentionPacket.Request.INSTANCE && settings().proxyEnabled()) {
+                scheduler.executeAtEntity(carrier, () -> updateMentionStatus(carrier, true));
             }
-        }, directory -> {
-            sessions.updateRemoteNames(directory.players());
-            mentionCompletions.refresh();
         });
         chatService = new ChatService(
                 this, scheduler, messages, settings, sessions, renderer, functions, scripts, transport,
@@ -229,9 +243,13 @@ public final class FXChatBukkit extends JavaPlugin {
                 if (event.getPlugin() != FXChatBukkit.this) chatService.unregisterChannels(event.getPlugin());
             }
         }, this);
+        superVanish = new SuperVanishHook(this,
+                player -> scheduler.executeAtEntity(player, () -> updateMentionStatus(player, settings().proxyEnabled())),
+                () -> resampleMentionStatuses(settings().proxyEnabled()));
         transport.enable();
 
         commandMap = getServer().getCommandMap();
+        configuredCommandHelp = new ConfiguredCommandHelp(getServer().getHelpMap(), getLogger()::warning);
         command = new FXChatCommand(this, scheduler, sessions, messages, functions, chatService,
                 muteService, ignoreService, transport);
         registerConfiguredCommands(command, settings);
@@ -239,14 +257,15 @@ public final class FXChatBukkit extends JavaPlugin {
         scheduler.runGlobal(() -> {
             for (Player player : Bukkit.getOnlinePlayers()) {
                 scheduler.runAtEntity(player, () -> {
-                    sessions.join(player);
-                    mentionCompletions.refreshFor(player.getUniqueId());
+                    if (player.isOnline() && !sessions.isCurrent(player)) {
+                        initializeSession(player);
+                    }
                 });
             }
         });
         Bukkit.getPluginManager().registerEvents(
                 new FXChatListener(scheduler, chatService, chatFilters, sessions, mentionCompletions, functions, blockLocker,
-                        ignoreService, renderer, playerChannelService), this);
+                        ignoreService, renderer, this::initializeSession), this);
         if (getCommand("fxchat") != null) {
             Objects.requireNonNull(getCommand("fxchat")).setExecutor(command);
             Objects.requireNonNull(getCommand("fxchat")).setTabCompleter(command);
@@ -255,7 +274,39 @@ public final class FXChatBukkit extends JavaPlugin {
             registerViewCommand("view-enderchest", command);
             registerViewCommand("view-container", command);
         }
+        configuredCommandHelp.attach(getDescription().getCommands().keySet().stream()
+                .map(this::getCommand).filter(Objects::nonNull).toList(), this);
         getLogger().info("FXChat enabled on " + (FoliaSupport.isFolia() ? "Folia" : "Paper") + ".");
+    }
+
+    private void initializeSession(Player player) {
+        muteService.join(player.getUniqueId());
+        boolean mentionable = superVanish.isMentionable(player);
+        sessions.join(player, mentionable);
+        playerChannelService.restore(player.getUniqueId(), sessions);
+        mentionCompletions.refreshFor(player.getUniqueId());
+        if (settings().proxyEnabled()) {
+            transport.sendMentionStatus(player, mentionable);
+        }
+    }
+
+    private void updateMentionStatus(Player player, boolean advertise) {
+        if (!player.isOnline() || !sessions.isCurrent(player)) {
+            return;
+        }
+        boolean mentionable = superVanish.isMentionable(player);
+        if (sessions.updateMentionable(player, mentionable)) {
+            mentionCompletions.refresh();
+        }
+        if (advertise) {
+            transport.sendMentionStatus(player, settings().proxyEnabled() && mentionable);
+        }
+    }
+
+    private void resampleMentionStatuses(boolean advertise) {
+        for (UUID id : sessions.onlineIds()) {
+            sessions.runAt(id, scheduler, player -> updateMentionStatus(player, advertise));
+        }
     }
 
     private void saveDefaultDirectoryIfMissing(String name, List<String> resources) {
@@ -322,7 +373,8 @@ public final class FXChatBukkit extends JavaPlugin {
         scheduler.runAsync(() -> {
             try {
                 updateConfigurationFiles();
-                Settings nextSettings = settingsLoader.load();
+                var nextFilters = settingsLoader.loadFilters();
+                Settings nextSettings = settingsLoader.load(nextFilters);
                 FunctionSettings nextFunctions = FunctionSettings.load(
                         new java.io.File(getDataFolder(), "functions.yml"), getLogger()::warning);
                 CustomFunctionSettings nextCustomFunctions = CustomFunctionSettings.load(
@@ -332,15 +384,20 @@ public final class FXChatBukkit extends JavaPlugin {
                 messages.reload(nextSettings.language());
                 scheduler.runGlobal(() -> {
                     try {
+                    boolean advertiseMentionStatuses = settings.proxyEnabled() || nextSettings.proxyEnabled();
                     chatService.updateSettings(nextSettings);
+                    muteService.refreshSessions();
                     settings = nextSettings;
                     getLogger().info("Chat debug logging: " + (nextSettings.debug() ? "enabled" : "disabled"));
                     functions.updateSettings(nextFunctions);
                     functions.updateCustomFunctions(nextCustomFunctions);
-                    mentionCompletions.updateMentionAll(
-                            nextFunctions.mentionAll().enabled(), nextFunctions.mentionAll().keys());
+                    if (!nextSettings.proxyEnabled()) {
+                        sessions.clearRemoteMentions();
+                    }
+                    mentionCompletions.updateSettings(nextFunctions);
+                    resampleMentionStatuses(advertiseMentionStatuses);
                     scripts.update(nextScripts);
-                    chatFilters.update(nextSettings.filters());
+                    chatFilters.update(nextSettings.filters(), nextFilters);
                     ignoreService.reloadLayout();
                     registerConfiguredCommands(command, settings());
                     sendReloadResult(replyPlayerId, "command.reload-success");
@@ -367,6 +424,9 @@ public final class FXChatBukkit extends JavaPlugin {
     @Override
     public void onDisable() {
         getServer().getServicesManager().unregisterAll(this);
+        if (configuredCommandHelp != null) {
+            configuredCommandHelp.detachDeclared(this);
+        }
         unregisterConfiguredCommands();
         if (chatService != null) {
             chatService.close();
@@ -396,6 +456,9 @@ public final class FXChatBukkit extends JavaPlugin {
         if (scripts != null) {
             scripts.close();
         }
+        if (superVanish != null) {
+            superVanish.close();
+        }
         if (mentionCompletions != null) {
             mentionCompletions.close();
         }
@@ -408,6 +471,7 @@ public final class FXChatBukkit extends JavaPlugin {
         if (scheduler != null) {
             scheduler.close();
         }
+        DatabaseSettings.stopDrivers();
 
     }
 
@@ -480,6 +544,7 @@ public final class FXChatBukkit extends JavaPlugin {
         registerConfiguredCommand(
                 handler, labels, "trc", List.of(), "Send a MiniMessage", "/trc <send|sendproxy> ...", ConfigCommand.Kind.TRC
         );
+        configuredCommandHelp.attach(configuredCommands, this);
     }
 
     private void registerConfiguredCommand(
@@ -524,6 +589,7 @@ public final class FXChatBukkit extends JavaPlugin {
         if (commandMap == null || configuredCommands.isEmpty()) {
             return;
         }
+        configuredCommandHelp.detach(configuredCommands);
         for (ConfigCommand command : configuredCommands) {
             command.unregister(commandMap);
             removeKnownCommand(command);

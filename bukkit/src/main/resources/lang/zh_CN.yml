@@ -46,6 +46,7 @@ trc:
   invalid-message: "<red>消息无效或过长。</red>"
 
 chat:
+  checking-status: "<yellow>正在确认聊天状态，消息未发送，请稍后重试。</yellow>"
   repeated-message: "<yellow>请不要重复发送相同消息。</yellow>"
   no-permission: "<red>你没有聊天权限。</red>"
   channel-no-permission: "<red>你没有权限使用该聊天频道。</red>"

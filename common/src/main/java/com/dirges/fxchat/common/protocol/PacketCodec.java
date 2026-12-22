@@ -7,7 +7,9 @@ import java.io.DataOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 /** Small length-prefixed protocol with strict bounds at the proxy trust boundary. */
@@ -21,6 +23,7 @@ public final class PacketCodec {
     private static final byte PRIVATE_MESSAGE = 3;
     private static final byte MUTE = 4;
     private static final byte SYSTEM_MESSAGE = 5;
+    private static final byte MENTION_DIRECTORY = 6;
     private static final int MAX_STRING_BYTES = 16 * 1024;
 
     private PacketCodec() {
@@ -55,17 +58,31 @@ public final class PacketCodec {
     }
 
     public static byte[] encode(DirectoryPacket packet) {
+        return encodeDirectory(DIRECTORY, 0L, packet.players(), Set.of());
+    }
+
+    public static byte[] encode(MentionDirectoryPacket packet) {
+        return encodeDirectory(MENTION_DIRECTORY, packet.revision(), packet.players(), packet.mentionable());
+    }
+
+    private static byte[] encodeDirectory(byte type, long revision, Map<UUID, String> players, Set<UUID> mentionable) {
         try {
             ByteArrayOutputStream bytes = new ByteArrayOutputStream(1024);
             try (DataOutputStream output = new DataOutputStream(bytes)) {
-                writeHeader(output, DIRECTORY);
-                if (packet.players().size() > 4096) {
+                writeHeader(output, type);
+                if (type == MENTION_DIRECTORY) {
+                    output.writeLong(revision);
+                }
+                if (players.size() > 4096) {
                     throw new IllegalArgumentException("FXChat directory is too large");
                 }
-                output.writeInt(packet.players().size());
-                for (java.util.Map.Entry<UUID, String> entry : packet.players().entrySet()) {
+                output.writeInt(players.size());
+                for (Map.Entry<UUID, String> entry : players.entrySet()) {
                     writeUuid(output, entry.getKey());
                     writeString(output, entry.getValue());
+                    if (type == MENTION_DIRECTORY) {
+                        output.writeBoolean(mentionable.contains(entry.getKey()));
+                    }
                 }
             }
             byte[] result = bytes.toByteArray();
@@ -170,6 +187,7 @@ public final class PacketCodec {
             Object packet = switch (input.readByte()) {
                 case CHAT -> readChat(input);
                 case DIRECTORY -> readDirectory(input);
+                case MENTION_DIRECTORY -> readMentionDirectory(input);
                 case PRIVATE_MESSAGE -> readPrivateMessage(input);
                 case MUTE -> readMute(input);
                 case SYSTEM_MESSAGE -> readSystemMessage(input);
@@ -206,15 +224,32 @@ public final class PacketCodec {
     }
 
     private static DirectoryPacket readDirectory(DataInputStream input) throws IOException {
+        return new DirectoryPacket(readDirectoryPlayers(input, null));
+    }
+
+    private static MentionDirectoryPacket readMentionDirectory(DataInputStream input) throws IOException {
+        long revision = input.readLong();
+        Set<UUID> mentionable = new HashSet<>();
+        Map<UUID, String> players = readDirectoryPlayers(input, mentionable);
+        return new MentionDirectoryPacket(revision, players, mentionable);
+    }
+
+    private static Map<UUID, String> readDirectoryPlayers(DataInputStream input, Set<UUID> mentionable)
+            throws IOException {
         int count = input.readInt();
-        if (count < 0 || count > 4096 || count * 20L > input.available()) {
+        long minimumEntryBytes = mentionable == null ? 20L : 21L;
+        if (count < 0 || count > 4096 || count * minimumEntryBytes > input.available()) {
             throw new IOException("Invalid FXChat directory size");
         }
         java.util.LinkedHashMap<UUID, String> players = new java.util.LinkedHashMap<>();
         for (int i = 0; i < count; i++) {
-            players.put(readUuid(input), readString(input));
+            UUID player = readUuid(input);
+            players.put(player, readString(input));
+            if (mentionable != null && input.readBoolean()) {
+                mentionable.add(player);
+            }
         }
-        return new DirectoryPacket(players);
+        return players;
     }
 
     private static PrivateMessagePacket readPrivateMessage(DataInputStream input) throws IOException {

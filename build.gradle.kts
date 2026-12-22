@@ -7,7 +7,7 @@ plugins {
 
 allprojects {
     group = "com.dirges.fxchat"
-    version = "1.0.4"
+    version = providers.gradleProperty("version").get()
 
     repositories {
         mavenCentral()
